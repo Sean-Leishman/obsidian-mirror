@@ -1,0 +1,12 @@
+[Unit]
+Description=Headless Obsidian for obsidian-mirror
+
+[Service]
+# VAULT, OBSIDIAN_BIN and (optionally) OBSIDIAN_PROFILE, CDP_PORT
+EnvironmentFile=%h/.config/obsidian-mirror/env
+ExecStart=%h/Projects/obsidian-mirror/launch-obsidian.sh ${VAULT}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

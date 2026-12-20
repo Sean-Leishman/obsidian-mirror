@@ -1,0 +1,19 @@
+
+# memory files are symlinks into the vault (canonical there)
+Notes.md
+LOG.md
+PLAN.md
+DECISIONS.md
+Todo.md
+.vault
+
+# local settings for compose
+.env
+fonts/*
+!fonts/README.md
+
+# the agent contract describes the author's own homelab and vault; kept local
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.cursorrules

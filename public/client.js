@@ -1,0 +1,708 @@
+// Rebuilds Obsidian's page inside the iframe from the relay's snapshot + change stream.
+import { gateOf, verdict, motion } from './gate.js';
+
+// One frame per Obsidian window (see Windows below); these name the one being drawn into.
+let frame = document.getElementById('view'), doc = frame.contentDocument, win = frame.contentWindow;
+let nodes = new Map();
+const idOf = new WeakMap();
+let scrolls = [];
+
+function build(o) {
+  if (o.ref) return nodes.get(o.ref);
+  if ('t' in o) {
+    const n = doc.createTextNode(o.t);
+    nodes.set(o.id, n);
+    idOf.set(n, o.id);
+    return n;
+  }
+  const n = o.ns ? doc.createElementNS(o.ns, o.tag) : doc.createElement(o.tag);
+  for (const [k, v] of Object.entries(o.a)) {
+    try { n.setAttribute(k, v); } catch {}
+  }
+  nodes.set(o.id, n);
+  idOf.set(n, o.id);
+  if ('css' in o) n.textContent = o.css;
+  else for (const c of o.c) { const k = build(c); if (k) n.appendChild(k); }
+  if ('v' in o) n.value = o.v;
+  if (o.s) scrolls.push([n, o.s]);
+  return n;
+}
+
+const sheetsFrom = list => list.map(css => {
+  const s = new win.CSSStyleSheet();
+  s.replaceSync(css);
+  return s;
+});
+// The copy must not react to input itself: no local selection or caret, only what Obsidian draws.
+const INERT = `* { user-select: none !important; caret-color: transparent !important; }
+  .mirror-caret { position: fixed; width: 2px; pointer-events: none; z-index: 2147483647; animation: mirror-blink 1.2s steps(1) infinite; }
+  .mirror-sel { position: fixed; pointer-events: none; z-index: 2147483646; }
+  @keyframes mirror-blink { 50% { opacity: 0; } }
+  @keyframes mirror-blink2 { 50% { opacity: 0; } }
+  /* With scripts off a canvas shows its fallback content; its picture comes as a background. */
+  canvas { color: transparent !important; text-shadow: none !important; }
+  canvas > * { visibility: hidden !important; }
+  @supports (-moz-appearance: none) {
+    /* Firefox resolves this 100% against the auto-height cell as 0, collapsing every table row. */
+    .markdown-source-view.mod-cm6 .cm-table-widget .table-cell-wrapper { height: auto; }
+    /* Chromium shows number arrows only on hover; Firefox's always-on ones hide narrow values (PDF++ zoom). */
+    input[type=number] { -moz-appearance: textfield; }
+  }`;
+// The server's font files under the names Obsidian asks for (see /fonts.css in the relay).
+// A sheet can only be adopted by the document it was made for, so each frame has its own.
+let fontsCss = '';
+const adopt = c => { c.doc.adoptedStyleSheets = [...c.sheets, ...c.fonts, ...c.inert]; };
+const setSheets = list => { cur.sheets = sheetsFrom(list); adopt(cur); };
+const loadFonts = () => fetch('/fonts.css').then(r => r.ok ? r.text() : '').then(css => {
+  fontsCss = css;
+  for (const c of [initial, ...copies.values()]) {
+    if (!c.inert) continue;
+    const back = cur;
+    use(c);
+    c.fonts = sheetsFrom([css]);
+    use(back);
+    adopt(c);
+  }
+}).catch(() => {});
+
+// Positions this copy scrolled to by itself and sent to Obsidian: when Obsidian reports one of them
+// back it is only an echo, and applying it mid-scroll would jump back to where the scroll was.
+const sentScrolls = new WeakMap();
+// Positions set here from Obsidian's reports, whose scroll events must not be sent back.
+const appliedScrolls = new WeakMap();
+const posKey = (top, left) => `${top},${left}`;
+
+// Scroll positions only stick once the element is laid out.
+function applyScrolls() {
+  const pending = scrolls;
+  scrolls = [];
+  requestAnimationFrame(() => {
+    for (const [n, [top, left]] of pending) {
+      if (sentScrolls.get(n)?.includes(posKey(top, left))) continue;
+      n.scrollTop = top;
+      n.scrollLeft = left;
+      appliedScrolls.set(n, posKey(n.scrollTop, n.scrollLeft));
+    }
+  });
+}
+
+// Obsidian's text caret, sent by the agent (see caret() there). One element, moved: Firefox lays the
+// whole page out again for an element added to it, which made every typed key late. Switching
+// between two identical blinks restarts the blink, so the caret stays solid while typing.
+let caretEl = null, serverCaret = null, blink = false;
+// Elements of the copy's own, kept on the page and reused (see drawCaret).
+function overlay(el, className) {
+  if (el?.isConnected && el.ownerDocument === doc) return el;
+  el = doc.createElement('div');
+  el.className = className;
+  doc.documentElement.append(el);
+  return el;
+}
+function drawCaret(c) {
+  if (!c) { if (caretEl) caretEl.style.display = 'none'; return; }
+  caretEl = overlay(caretEl, 'mirror-caret');
+  blink = !blink;
+  caretEl.style.cssText = `left:${c.x}px;top:${c.y}px;height:${c.h}px;background:${c.color};animation-name:mirror-blink${blink ? '' : '2'}`;
+}
+
+const apply = {
+  kids: ({ id, c }) => nodes.get(id)?.replaceChildren(...c.map(build).filter(Boolean)),
+  attr: ({ id, name, v }) => {
+    const n = nodes.get(id);
+    if (!n) return;
+    try { v === null ? n.removeAttribute(name) : n.setAttribute(name, v); } catch {}
+    if (name === 'style') showPicture(n);
+  },
+  text: ({ id, t }) => { const n = nodes.get(id); if (n) n.data = t; },
+  css: ({ id, css }) => { const n = nodes.get(id); if (n) n.textContent = css; },
+  val: ({ id, v }) => { const n = nodes.get(id); if (n) n.value = v; },
+  scroll: ({ id, s }) => { const n = nodes.get(id); if (n) scrolls.push([n, s]); },
+  sheets: ({ sheets }) => setSheets(sheets),
+  caret: ({ c }) => setCaret(serverCaret = c),
+  drop: ({ ids }) => { for (const id of ids) nodes.delete(id); },
+};
+
+const events = new EventSource('/events');
+// A stream refused by the login proxy (session gone) or a restarting relay closes for good; a
+// full reload is what lets the login page take over, and then brings back a fresh snapshot.
+const reload = () => setTimeout(() => location.reload(), 2000);
+events.onerror = () => { if (events.readyState === EventSource.CLOSED) reload(); };
+events.onmessage = e => {
+  const t0 = performance.now();
+  try {
+    const msg = JSON.parse(e.data);
+    if (!('w' in msg)) onMessage(msg);
+    else if (msg.w === active) onMessage(msg.m);
+    else behind(msg.w, msg.m);
+    showTitle();
+  } finally { work(performance.now() - t0); }
+};
+const showTitle = () => { if (doc.title && document.title !== doc.title) document.title = doc.title; };
+// The note under a hidden frame says what it waits for once the wait is long.
+setTimeout(() => { if (!initial.styled) document.getElementById('loading').textContent = 'Still waiting for Obsidian. It may be starting, or downloading on its first run.'; }, 10000);
+function onMessage(msg) {
+  if (msg.type === 'viewport') return fit(msg);
+  if (msg.type === 'windows') return showWindows(msg.list);
+  if (msg.type === 'pixels') return paint(msg);
+  if (msg.type === 'snapshot') {
+    guesses = [];
+    undo = [];
+    state = null;
+    load(msg);
+  } else {
+    // Each window numbers its elements on its own: before its snapshot a change could land on
+    // the wrong element.
+    if (!cur.inert) return;
+    unguess();
+    for (const op of msg.ops) apply[op.op]?.(op);
+    if (msg.acks?.[viewer]) answer(msg.acks[viewer], msg.gate);
+    else if (msg.gate) state = msg.gate;
+    guess();
+    if (keyAt !== null) showLatency(performance.now() - keyAt);
+  }
+  applyScrolls();
+}
+function load(msg) {
+  nodes = cur.nodes = new Map();
+  doc.replaceChild(build(msg.root), doc.documentElement);
+  cur.inert ??= sheetsFrom([INERT]);
+  cur.fonts = sheetsFrom([fontsCss]);
+  setSheets(msg.sheets);
+  loadFonts();
+  if (!cur.styled) { cur.styled = true; reveal(cur); }
+}
+// Until its stylesheets (app.css, through /res/) arrive, a copy is raw HTML: it stays hidden, with
+// the loading note showing through, so a first load or a new window never flashes unstyled.
+function reveal(c) {
+  const links = [...c.doc.querySelectorAll('link[rel=stylesheet]')].filter(l => !l.sheet);
+  const loaded = links.map(l => new Promise(r => { l.addEventListener('load', r, { once: true }); l.addEventListener('error', r, { once: true }); }));
+  Promise.race([Promise.all(loaded), new Promise(r => setTimeout(r, 3000))]).then(() => c.frame.classList.remove('unstyled'));
+}
+
+// A canvas's picture, which the DOM copy cannot carry: the relay sends the part on screen as an
+// image, at l, t in the canvas, w by h. A canvas in a page without scripts (the copy) never shows
+// a bitmap, only its fallback content, so the picture is drawn as its CSS background.
+const painting = new WeakMap(), pictures = new WeakMap();
+function paint({ id, src, l, t, w, h }) {
+  const n = nodes.get(id);
+  if (!cur.inert || n?.tagName !== 'CANVAS') return;
+  // Decoded first, so the old picture stays until the new one can replace it.
+  const img = new Image();
+  painting.set(n, img);
+  img.onload = () => {
+    if (painting.get(n) !== img) return;  // a newer frame is on its way
+    pictures.set(n, { src, l, t, w, h });
+    showPicture(n);
+  };
+  img.src = src;
+}
+function showPicture(n) {
+  const p = pictures.get(n);
+  if (p) Object.assign(n.style, { backgroundImage: `url("${p.src}")`, backgroundPosition: `${p.l}px ${p.t}px`, backgroundSize: `${p.w}px ${p.h}px`, backgroundRepeat: 'no-repeat' });
+}
+
+// ---- Windows: each of Obsidian's windows (Settings opens in its own) is drawn into a frame of its
+// own, all kept up to date, one shown: switching needs nothing from the network (Main's snapshot is
+// about 1 MB), and a hidden frame keeps its styles and scroll positions.
+const copies = new Map();
+const makeCopy = f => ({ frame: f, doc: f.contentDocument, win: f.contentWindow, nodes: new Map(), sheets: [], fonts: [], inert: null, caret: null, caretEl: null, selEls: [] });
+const initial = makeCopy(frame);
+let cur = initial;
+function use(c) { cur = c; ({ frame, doc, win, nodes } = c); }
+function copyFor(w) {
+  if (copies.has(w)) return copies.get(w);
+  let c = initial;
+  if ([...copies.values()].includes(initial)) {
+    const f = document.createElement('iframe');
+    f.setAttribute('sandbox', 'allow-same-origin');
+    f.className = 'behind unstyled';
+    document.body.insertBefore(f, initial.frame.nextSibling);
+    c = makeCopy(f);
+    wire(c.win);
+    if (shown) fit(shown, f);
+  }
+  copies.set(w, c);
+  return c;
+}
+// A window not shown: its changes are applied to its frame all the same.
+function behind(w, msg) {
+  const c = msg.type === 'snapshot' ? copyFor(w) : copies.get(w);
+  if (!c) return;
+  const back = cur;
+  use(c);
+  if (msg.type === 'snapshot') load(msg);
+  else if (msg.type === 'pixels') paint(msg);
+  else if (c.inert) for (const op of msg.ops) op.op === 'caret' ? c.caret = op.c : apply[op.op]?.(op);
+  applyScrolls();
+  use(back);
+}
+
+// Obsidian has one window, sized by whichever viewer opened or resized last. A viewer whose window
+// differs draws the page at Obsidian's size, scaled to fit: any other size would lay text out
+// differently from where Obsidian puts the cursor, the selection and clicks.
+let shown = null;
+function fit({ width, height }, ...frames) {
+  shown = { width, height };
+  const s = Math.min(innerWidth / width, (innerHeight - tabsEl.offsetHeight) / height);
+  for (const f of frames.length ? frames : document.querySelectorAll('iframe')) {
+    f.style.width = `${width}px`;
+    f.style.height = `${height}px`;
+    f.style.transform = s === 1 ? '' : `scale(${s})`;
+  }
+}
+const sendViewport = () => fetch('/viewport', {
+  method: 'POST',
+  body: JSON.stringify({ width: innerWidth, height: innerHeight - tabsEl.offsetHeight }),
+});
+
+// ---- Obsidian's windows (Settings opens in its own) as tabs above the copy, one shown at a time. ----
+const tabsEl = document.getElementById('tabs');
+let windows = [], active = null;
+function showWindows(list) {
+  const known = new Set(windows.map(w => w.id)), first = active === null;
+  windows = list;
+  const opened = list.filter(w => !known.has(w.id)).at(-1);
+  if (first) { active = list[0]?.id ?? null; if (active) use(copyFor(active)); }
+  else if (!list.some(w => w.id === active)) switchTo(list[0]?.id);  // its window closed
+  // A new window is shown at once, as on the desktop; its snapshot comes by itself, once the
+  // relay has put the agent in it.
+  else if (opened) switchTo(opened.id, true);
+  for (const [w, c] of copies) {
+    if (list.some(l => l.id === w)) continue;
+    copies.delete(w);
+    if (c !== initial) c.frame.remove();
+  }
+  const hidden = list.length < 2, changed = tabsEl.hidden !== hidden;
+  tabsEl.hidden = hidden;
+  drawTabs();
+  if (changed) { sendViewport(); if (shown) fit(shown); }
+}
+function drawTabs() {
+  tabsEl.replaceChildren(...windows.map(w => {
+    const b = document.createElement('button');
+    b.textContent = w.title;
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', w.id === active);
+    b.onclick = () => switchTo(w.id);
+    return b;
+  }));
+}
+function switchTo(id, opened = false) {
+  if (!id || id === active) return;
+  Object.assign(cur, { caret: serverCaret, caretEl, selEls });
+  active = id;
+  guesses = [];
+  undo = [];
+  state = null;
+  const to = copyFor(id);
+  if (!to.inert && !opened) post({ kind: 'snapshot' });
+  for (const c of copies.values()) c.frame.classList.toggle('behind', c !== to);
+  use(to);
+  ({ caretEl, selEls } = to);
+  setCaret(serverCaret = to.caret);
+  drawTabs();
+  showTitle();
+}
+let resizeTimer;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(sendViewport, 150); });
+sendViewport();
+
+// ---- Input: replay what happens here on the real app, in order, over one WebSocket. ----
+// Acks of numbered input (see Prediction) go to every viewer; each takes the ones under its own name.
+const viewer = Math.random().toString(36).slice(2, 10);
+let socket = null;
+let outbox = [];
+let refused = 0;
+function connectInput() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/input?v=${viewer}`);
+  ws.onopen = () => { refused = 0; socket = ws; flush(); };
+  ws.onclose = () => {
+    if (socket === ws) socket = null;
+    // Repeated refusals mean the login is gone; a reload goes through the login page.
+    if (++refused >= 3) reload();
+    else setTimeout(connectInput, 500);
+  };
+}
+connectInput();
+
+function flush() {
+  if (socket?.readyState !== WebSocket.OPEN || !outbox.length) return;
+  socket.send(JSON.stringify(outbox));
+  outbox = [];
+}
+
+// Only the latest pointer position, and the latest scroll of each element, matter: those go once
+// a frame. Anything else goes at once, after them, so a click lands where the pointer last was.
+const latest = new Map();
+let tick = null;
+const takeLatest = () => { outbox.push(...latest.values()); latest.clear(); };
+function post(ev) {
+  ev.w = active;
+  if (ev.type === 'mouseMoved' || ev.kind === 'scroll') {
+    latest.set(ev.kind === 'scroll' ? ev.id : 'pointer', ev);
+    tick ??= requestAnimationFrame(() => { tick = null; takeLatest(); flush(); });
+    return;
+  }
+  takeLatest();
+  outbox.push(ev);
+  flush();
+}
+
+const mods = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+const BUTTONS = ['left', 'middle', 'right', 'back', 'forward'];
+// The frame is the same size as Obsidian's page, so frame coordinates are page coordinates.
+const mouse = (e, type, extra = {}) => post({
+  kind: 'mouse', type, x: e.clientX, y: e.clientY, modifiers: mods(e), buttons: e.buttons, ...extra,
+  ...(type !== 'mouseMoved' && { seq: blind = number() }),
+});
+
+const stop = e => e.preventDefault();
+function wire(win) {
+  const doc = win.document;
+  win.addEventListener('mousedown', e => mouse(e, 'mousePressed', { button: BUTTONS[e.button], clickCount: e.detail || 1 }), true);
+  win.addEventListener('mouseup', e => mouse(e, 'mouseReleased', { button: BUTTONS[e.button], clickCount: e.detail || 1 }), true);
+  win.addEventListener('mousemove', e => mouse(e, 'mouseMoved', { button: e.buttons & 1 ? 'left' : e.buttons & 2 ? 'right' : 'none' }), true);
+  // The wheel scrolls this copy at once (see the scroll listener); only Ctrl+wheel, Obsidian's zoom,
+  // goes to the app, and the wheel over a canvas (Graph view zooms with it).
+  win.addEventListener('wheel', e => {
+    if (!e.ctrlKey && e.target.tagName !== 'CANVAS') return;
+    e.preventDefault();
+    const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? win.innerHeight : 1;
+    mouse(e, 'mouseWheel', { deltaX: e.deltaX * k, deltaY: e.deltaY * k });
+  }, { capture: true, passive: false });
+  win.addEventListener('scroll', e => {
+    // A hidden window's frame only scrolls by Obsidian's reports, and ids are per window.
+    if (win !== cur.win) return;
+    const n = e.target === doc ? doc.scrollingElement : e.target;
+    // The caret and selection are drawn over the page, so they move with it by hand.
+    if (caretWant) setCaret(caretWant);
+    const id = idOf.get(n), pos = posKey(n.scrollTop, n.scrollLeft);
+    if (!id || appliedScrolls.get(n) === pos) return;
+    const sent = sentScrolls.get(n) || [];
+    sentScrolls.set(n, [...sent.slice(-31), pos]);
+    post({ kind: 'scroll', id, top: n.scrollTop, left: n.scrollLeft });
+  }, true);
+  // Links, menus, drags and form controls in the copy would act locally; the real app handles them.
+  for (const t of ['click', 'auxclick', 'dblclick', 'contextmenu', 'dragstart', 'drop', 'submit', 'beforeinput']) win.addEventListener(t, stop, true);
+  keysFrom(win);
+}
+
+let keyAt = null;
+const latencyEl = location.hash.includes('stats') ? document.body.appendChild(Object.assign(document.createElement('div'), {
+  style: 'position:fixed;right:8px;bottom:28px;padding:2px 6px;font:12px monospace;background:#000a;color:#0f0;pointer-events:none',
+})) : null;
+function showLatency(ms) {
+  keyAt = null;
+  if (ms) tally.unguessed.push(Math.round(ms));
+  if (!latencyEl) return;
+  // How the guessing is going, to tell a slow link from keys that are not being guessed.
+  const why = !showing ? 'off: round trip too short' : revoked ? 'paused: wrong guess' : state ? gateOf(state) : 'no state';
+  latencyEl.textContent = `key→screen ${ms.toFixed(0)} ms · round trip ${srtt?.toFixed(0) ?? '?'} ms · guessed ${tally.guessed}/${tally.keys} · ${why}`;
+}
+
+function key(e, down) {
+  if (e.isComposing || e.key === 'Process' || e.key === 'Dead') return;  // IME: sent whole on compositionend
+  e.preventDefault();
+  let text = '';
+  if (down && e.key === 'Enter') text = '\r';
+  else if (down && e.key.length === 1 && !e.ctrlKey && !e.metaKey) text = e.key;
+  if (down && keyAt === null) keyAt = performance.now();
+  const seq = down ? number() : undefined;
+  if (down) predict(e, seq);
+  if (down && guesses.at(-1)?.seq === seq) showLatency(0);
+  post({
+    kind: 'key', type: down ? (text ? 'keyDown' : 'rawKeyDown') : 'keyUp',
+    key: e.key, code: e.code, windowsVirtualKeyCode: e.keyCode, nativeVirtualKeyCode: e.keyCode,
+    modifiers: mods(e), text, unmodifiedText: text, autoRepeat: e.repeat, location: e.location, seq,
+    guessed: down && guesses.at(-1)?.seq === seq,
+  });
+}
+// Keys can arrive at a frame or, before it has focus, at this page.
+function keysFrom(w) {
+  w.addEventListener('keydown', e => key(e, true), true);
+  w.addEventListener('keyup', e => key(e, false), true);
+  w.addEventListener('compositionend', e => e.data && post({ kind: 'text', text: e.data, seq: blind = number() }), true);
+}
+wire(win);
+keysFrom(window);
+
+// ---- Prediction: draw a key at once when the vim gate (gate.js) says what it will do; Obsidian's
+// answer replaces the guess a round trip later. The relay acks each numbered input once Obsidian
+// has handled it, with the agent's report of what the next key will do (vimGate there).
+// `#predict` in the URL guesses on any link; otherwise only on one slow enough to need it.
+const force = location.hash.includes('predict');
+let sent = 0, answered = 0, blind = 0;  // inputs: the last numbered, acked, and not guessed
+const sentAt = new Map();
+let state = null, srtt = null, showing = force, revoked = false;
+let guesses = [];  // { seq, key, v }: keys drawn before their ack, oldest first
+let undo = [];     // what takes the drawn guesses back off the copy
+let caretMoved = false;
+const tally = { keys: 0, guessed: 0, held: {}, unguessed: [], msgs: 0, workMs: 0, maxMs: 0, caretOff: [], paint: [] };  // for the #stats badge and /stats
+// Diagnosis: what the guessing did here, every few seconds while keys are typed, for the relay's log.
+setInterval(() => {
+  if (!tally.keys) return;
+  navigator.sendBeacon('/stats', JSON.stringify({
+    viewer, ua: navigator.userAgent.slice(-40), srtt: Math.round(srtt), showing,
+    screen: `${innerWidth}x${innerHeight}@${devicePixelRatio} frame ${frame.style.width}x${frame.style.height} ${frame.style.transform}`, ...tally,
+  }));
+  Object.assign(tally, { keys: 0, guessed: 0, held: {}, unguessed: [], msgs: 0, workMs: 0, maxMs: 0, caretOff: [], paint: [] });
+}, 5000);
+
+// Time spent drawing the relay's messages, to tell a slow browser from a slow server.
+function work(ms) {
+  tally.msgs++;
+  tally.workMs += Math.round(ms);
+  tally.maxMs = Math.max(tally.maxMs, Math.round(ms));
+}
+
+function number() {
+  sentAt.set(++sent, performance.now());
+  return sent;
+}
+
+function predict(e, seq) {
+  const key = e.key === 'Backspace' ? 'BS' : e.key === 'Enter' || e.key.length === 1 ? e.key : null;
+  let v = 'hold';
+  // Only from a state Obsidian has reported after every key that was not guessed.
+  let why = !key || e.ctrlKey || e.metaKey || e.altKey ? 'not a typed key' : !showing ? 'round trip short'
+    : revoked ? 'wrong guess' : !state ? 'no state' : answered < blind ? 'waiting for an earlier key' : '';
+  if (!why && gateOf(state) === 'motion' && state.lines) {
+    const from = moved(state, guesses);
+    v = from && motion(key, from, state.lines.rows) ? 'move' : 'hold';
+    why = 'normal mode, motion gate';
+  } else if (!why && (key !== 'Enter' || state.enter)) {
+    const moved = guesses.reduce((n, g) => n + (g.v === 'right') - (g.v === 'left'), 0);
+    const now = state.reach ? { ...state, reach: { ...state.reach, at: state.reach.at + moved } } : state;
+    v = verdict(gateOf(now), key, now);
+    why = `${now.mode} mode, ${gateOf(now)} gate`;
+  } else why ||= 'Enter outside normal mode';
+  if (key) tally.keys++;
+  if (v === 'hold') { tally.held[why] = (tally.held[why] ?? 0) + 1; blind = seq; return; }
+  tally.guessed++;
+  // From the key event's creation (so time it waited behind other work counts) until the frame
+  // showing the guess has been drawn: what the eye sees.
+  if (tally.paint.length < 40) requestAnimationFrame(() => setTimeout(() => tally.paint.push(Math.round(performance.now() - e.timeStamp)), 0));
+  guesses.push({ seq, key, v });
+  unguess();
+  guess();
+}
+
+// Obsidian has handled every input up to `seq`, and `s` is what it reported after them.
+function answer(seq, s) {
+  const at = sentAt.get(seq);
+  if (at !== undefined) {
+    const rtt = performance.now() - at;
+    srtt = srtt === null ? rtt : 0.875 * srtt + 0.125 * rtt;
+    // As tether does: shown above 30 ms, and not again until below 20.
+    showing = force || srtt > 30 || (showing && srtt >= 20);
+  }
+  for (const k of sentAt.keys()) if (k <= seq) sentAt.delete(k);
+  const done = guesses.filter(g => g.seq <= seq);
+  if (done.length && done.every(g => g.v === 'move') && state.lines && s.lines) {
+    const p = moved(state, done);
+    if (!p || state.lines.rows[p.row].from + p.col !== s.lines.head) revoked = true;
+  }
+  const typed = guesses.filter(g => g.seq <= seq && g.v === 'show');
+  if (typed.length && typed.every(g => g.key !== 'BS' && g.key !== 'Enter') && s.at && 'off' in s.at) {
+    const node = nodes.get(s.at.id), text = typed.map(g => g.key).join('');
+    if (!node?.data?.slice(0, s.at.off).endsWith(text)) revoked = true;
+  }
+  if (revoked) { guesses = []; blind = sent; }
+  guesses = guesses.filter(g => g.seq > seq);
+  answered = seq;
+  state = s;
+  // A wrong guess stops the guessing until Obsidian has answered every key typed behind it.
+  if (seq >= sent) revoked = false;
+}
+
+// Draws the guesses still waiting over Obsidian's state; a guess that no longer fits is dropped,
+// with every guess behind it, and those keys wait for their ack like any other.
+function guess() {
+  if (!guesses.length) return;
+  let at = state.at && place(state.at), col = state.reach?.at, pos = moved(state, []), kept = 0;
+  for (const g of guesses) {
+    let ok;
+    if (g.v === 'show') ok = at = at && type(at, g.key);
+    else if (g.v === 'move') { const from = pos; ok = (pos = pos && motion(g.key, pos, state.lines.rows)) && moveTo(from, pos); }
+    else ok = moveCursor(col += g.v === 'right' ? 1 : -1);
+    if (!ok) break;
+    kept++;
+  }
+  if (kept < guesses.length) { blind = Math.max(blind, guesses.at(-1).seq); guesses.length = kept; }
+  if (at && kept && guesses.at(-1).v === 'show') { caretMoved = true; setCaret({ ...at, color: serverCaret?.color ?? 'currentColor' }); }
+}
+
+function unguess() {
+  for (const f of undo.reverse()) f();
+  undo = [];
+  if (caretMoved) { caretMoved = false; setCaret(serverCaret); }
+}
+
+const place = at => {
+  const n = nodes.get(at.id);
+  if (!n) return null;
+  if ('i' in at) return { el: n, i: at.i };
+  return n.nodeType === 3 && at.off <= n.data.length ? { node: n, off: at.off } : null;
+};
+
+function type({ node, off, el, i }, key) {
+  if (key === 'Enter') return split(node, off, el);
+  if (el) {  // an empty line
+    if (key === 'BS') return null;
+    const t = doc.createTextNode(key);
+    el.insertBefore(t, el.childNodes[i] ?? null);
+    undo.push(() => t.remove());
+    return { node: t, off: 1 };
+  }
+  if (key === 'BS' && off === 0) return null;
+  const before = node.data;
+  node.data = key === 'BS' ? before.slice(0, off - 1) + before.slice(off) : before.slice(0, off) + key + before.slice(off);
+  undo.push(() => { node.data = before; });
+  return { node, off: key === 'BS' ? off - 1 : off + 1 };
+}
+
+// Where vim's cursor is after the guessed motions in `list`, from where `s` has it.
+function moved(s, list) {
+  const L = s.lines;
+  let p = L && { row: L.at, col: L.col, want: L.want ?? Infinity };
+  for (const g of list) if (g.v === 'move') p = p && motion(g.key, p, L.rows);
+  return p;
+}
+
+// Vim's block cursor from `from` to `to` among the lines the agent reported: moved by as much as
+// the two characters are apart in this copy.
+function moveTo(from, to) {
+  const L = state.lines, r = L.rows[to.row], el = nodes.get(L.cur), t = el?.firstChild;
+  const a = charBox(from), b = charBox(to);
+  if (!a || !b || !el || t?.nodeType !== 3) return false;
+  const [left, top, data] = [el.style.left, el.style.top, t.data];
+  el.style.left = `${parseFloat(left) + b.left - a.left}px`;
+  el.style.top = `${parseFloat(top) + b.top - a.top}px`;
+  t.data = !r.text[to.col] || r.text[to.col] === ' ' ? '\u00a0' : r.text[to.col];
+  undo.push(() => { el.style.left = left; el.style.top = top; t.data = data; });
+  return true;
+}
+
+// Where character `col` of line `row` is in this copy. An empty line has none, so one is put in
+// for as long as it takes to measure it.
+function charBox({ row, col }) {
+  const r = state.lines.rows[row], line = nodes.get(r?.id);
+  if (!line?.isConnected) return null;
+  const probe = r.text ? null : line.insertBefore(doc.createTextNode('x'), line.firstChild);
+  const text = line.firstChild;
+  if (text?.nodeType !== 3 || text.data !== (r.text || 'x') || col >= text.length) { probe?.remove(); return null; }
+  const at = doc.createRange();
+  at.setStart(text, col);
+  at.setEnd(text, col + 1);
+  const box = at.getBoundingClientRect();
+  probe?.remove();
+  return box;
+}
+
+// Enter on a plain line (the agent's `enter`): the line ends at the cursor and the rest, less the
+// blanks it starts with, goes on a new line below, with the caret at its start. Not when the text
+// typed on the line has made it a list, quote, heading or the like since.
+function split(node, off, el) {
+  const line = el ?? node.parentElement;
+  if (!line?.classList.contains('cm-line') || (node && line.firstChild !== node)) return null;
+  if (/^(\s|[-*+] |\d+[.)]\s|>|#|```|\|)/.test(line.textContent)) return null;
+  const next = doc.createElement('div');
+  next.className = 'cm-line';
+  const rest = node ? node.data.slice(off).replace(/^\s+/, '') : '';
+  if (node) {
+    const before = node.data;
+    node.data = before.slice(0, off);
+    const br = node.data ? null : line.appendChild(doc.createElement('br'));
+    undo.push(() => { node.data = before; br?.remove(); });
+  }
+  line.after(next);
+  undo.push(() => next.remove());
+  if (rest) {
+    next.append(rest);
+    return { node: next.firstChild, off: 0 };
+  }
+  next.append(doc.createElement('br'));
+  return { el: next, i: 0 };
+}
+
+// Vim's block cursor onto character `col` of the reach the agent measured.
+function moveCursor(col) {
+  const r = state.reach, el = r && nodes.get(r.cur), t = el?.firstChild;
+  if (!el || t?.nodeType !== 3 || col < r.lo || col > r.hi) return false;
+  const [left, data] = [el.style.left, t.data];
+  el.style.left = `${r.xs[col]}px`;
+  t.data = r.chars[col] === ' ' ? '\u00a0' : r.chars[col];
+  undo.push(() => { el.style.left = left; t.data = data; });
+  return true;
+}
+
+// The text caret and the selection, Obsidian's (from the agent's caret()) or after the last typed
+// guess, placed by this copy's own text. Done just before the frame is drawn: measuring at once
+// would lay the whole page out for every message, which a slower machine cannot keep up with.
+let caretWant = null, caretFrame = false, selEls = [], lastGuessed = null;
+function setCaret(c) {
+  caretWant = c;
+  if (!caretFrame) { caretFrame = true; requestAnimationFrame(placeCaret); }
+}
+function placeCaret() {
+  caretFrame = false;
+  const c = caretWant;
+  let used = 0;
+  if (c?.sel) { drawCaret(null); used = drawSelection(c); }
+  for (const e of selEls.slice(used)) e.style.display = 'none';
+  if (c?.sel) return;
+  const p = c?.node || c?.el ? c : c?.at && place(c.at);
+  const b = p && (p.node ?? p.el).isConnected && locate(p);
+  drawCaret(b ? { ...b, color: c.color } : c?.x !== undefined ? c : null);
+  // Once Obsidian has caught up, how far its caret is from where the last guess drew one.
+  if (c?.node || c?.el) lastGuessed = b;
+  else if (b && lastGuessed && !guesses.length && tally.caretOff.length < 20) {
+    tally.caretOff.push([b.x - lastGuessed.x, b.y - lastGuessed.y].map(Math.round).join(','));
+    lastGuessed = null;
+  }
+}
+
+// Where a caret at text position `p` is drawn in this copy.
+function locate(p) {
+  const r = doc.createRange();
+  if (p.node) {
+    if (!p.node.data.length) return null;
+    r.setStart(p.node, Math.max(p.off - 1, 0));
+    r.setEnd(p.node, Math.max(p.off, 1));
+    const b = r.getBoundingClientRect();
+    return { x: p.off ? b.right : b.left, y: b.top, h: b.height };
+  }
+  r.setStart(p.el, p.i);
+  const b = r.getClientRects()[0];
+  if (b) return { x: b.left, y: b.top, h: b.height };
+  // An empty line has no box for the caret; use the line's.
+  const e = p.el.getBoundingClientRect();
+  return { x: e.left + parseFloat(win.getComputedStyle(p.el).paddingLeft), y: e.top, h: e.height };
+}
+
+// The selection's highlight over each piece of text in it.
+// Returns how many of the highlight elements it used.
+function drawSelection({ sel, color }) {
+  const [a, z] = sel.map(place);
+  if (!a || !z) return 0;
+  const r = doc.createRange();
+  try {
+    r.setStart(a.node ?? a.el, a.node ? a.off : a.i);
+    r.setEnd(z.node ?? z.el, z.node ? z.off : z.i);
+  } catch { return 0; }
+  let used = 0;
+  const texts = doc.createTreeWalker(r.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+  for (let t = texts.currentNode.nodeType === 3 ? texts.currentNode : texts.nextNode(); t; t = texts.nextNode()) {
+    if (!r.intersectsNode(t)) continue;
+    const part = doc.createRange();
+    part.selectNodeContents(t);
+    if (t === r.startContainer) part.setStart(t, r.startOffset);
+    if (t === r.endContainer) part.setEnd(t, r.endOffset);
+    for (const b of part.getClientRects()) {
+      const d = selEls[used] = overlay(selEls[used], 'mirror-sel');
+      d.style.cssText = `left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;background:${color}`;
+      used++;
+    }
+  }
+  return used;
+}

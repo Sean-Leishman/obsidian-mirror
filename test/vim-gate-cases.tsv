@@ -1,0 +1,39 @@
+# Vim gate cases: when a key typed into a vim may be drawn before the application answers.
+# SPDX-License-Identifier: MIT. This file only, unlike the rest of tether (GPL-3.0-or-later):
+# these rules are tether's own, not mosh's, and obsidian-mirror tests against a copy of it.
+#
+# One case per line, tab-separated. The application's state, as its probe reports it:
+#   mode     insert | normal | other (visual, replace, a command line) | unknown (no report)
+#   pending  1 when normal mode waits for more of a command (an operator, a count, a register)
+#   popup    1 when insert mode shows a completion menu or another popup opened since it began
+#   reach    lo:at:hi: in normal mode with nothing pending, the cursor at `at`, and `h` and `l`
+#            moving it one step per key within lo..=hi on its line; - when that cannot be
+#            vouched for (h or l mapped, the cursor on no plain character, anything pending)
+#   mapped   the keys that begin an insert-mode mapping; - for none
+# Then what follows from it:
+#   gate     insert | motion | cautious | block
+#   key      the first key typed in that state: a character, or BS for backspace
+#   expect   show: drawn at once | left, right: the cursor moved at once, nothing drawn |
+#            hold: nothing drawn and the cursor not moved before the application answers
+#
+# name	mode	pending	popup	reach	mapped	gate	key	expect
+insert letter	insert	0	0	-	-	insert	a	show
+insert space	insert	0	0	-	-	insert	 	show
+insert backspace	insert	0	0	-	-	insert	BS	show
+insert popup	insert	0	1	-	-	cautious	a	hold
+insert mapped key	insert	0	0	-	j	insert	j	hold
+insert other key while one is mapped	insert	0	0	-	j	insert	k	show
+normal l	normal	0	0	0:4:6	-	motion	l	right
+normal h	normal	0	0	0:4:6	-	motion	h	left
+normal h at the start of the reach	normal	0	0	0:0:6	-	motion	h	hold
+normal l at the end of the reach	normal	0	0	0:6:6	-	motion	l	hold
+normal x	normal	0	0	0:4:6	-	motion	x	hold
+normal j	normal	0	0	0:4:6	-	motion	j	hold
+normal d	normal	0	0	0:4:6	-	motion	d	hold
+normal colon	normal	0	0	0:4:6	-	motion	:	hold
+normal no reach	normal	0	0	-	-	cautious	l	hold
+normal pending	normal	1	0	-	-	cautious	l	hold
+other mode letter	other	0	0	-	-	cautious	a	hold
+other mode l	other	0	0	-	-	cautious	l	hold
+unknown mode letter	unknown	0	0	-	-	block	a	hold
+unknown mode h	unknown	0	0	-	-	block	h	hold

@@ -1,0 +1,413 @@
+// Injected into Obsidian's page by the relay. Sends one snapshot of the page, then a
+// stream of changes, through the `__mirrorEmit` binding. It changes nothing in the page except
+// scroll positions, which the viewer scrolls locally and sends back (see scrollTo), and scrollbars.
+(() => {
+  if (window.__mirror) { window.__mirror.snapshot(); return; }
+
+  const emit = msg => window.__mirrorEmit(JSON.stringify(msg));
+  const HTML_NS = 'http://www.w3.org/1999/xhtml';
+  // A pop-out window's <base> (app://) would leave every relative address in the copy unresolvable;
+  // addresses are made whole here instead (see attrValue).
+  const SKIP = new Set(['SCRIPT', 'NOSCRIPT', 'BASE']);
+  // Obsidian's CSP <meta> would block the /res/ stylesheets (Firefox applies it even when inserted
+  // late), and script preload links would only fetch Obsidian's code for nothing.
+  const skip = n => SKIP.has(n.tagName) || (n.tagName === 'META' && n.httpEquiv)
+    || (n.tagName === 'LINK' && !/\b(stylesheet|icon)\b/i.test(n.rel));
+  const FORM = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+
+  // An id is valid only while its node is in the page; a node that leaves is forgotten,
+  // so if it comes back it is sent again in full instead of as a possibly stale reference.
+  let ids = new WeakMap();
+  let byId = new Map();
+  let next = 1;
+
+  // The browser can't load app:// URLs, so route them through the relay's /res/ proxy.
+  // The relay puts its start id into RES when it injects this, so browsers may cache app files for good.
+  const RES = '/res/';
+  const rw = s => s.replace(/\b(app|file):\/\//g, (_, scheme) => `${RES}${scheme}/`);
+  const attrValue = (el, name, value) => {
+    if ((name === 'href' || name === 'src') && value) {
+      try { value = new URL(value, document.baseURI).href; } catch {}
+    }
+    return rw(value);
+  };
+  const cssOf = sheet => {
+    try { return rw([...sheet.cssRules].map(r => r.cssText).join('\n')); } catch { return ''; }
+  };
+  // Rule counts, to notice CSS inserted with insertRule (CodeMirror does this), which fires no mutation.
+  const ruleCount = sheet => { try { return sheet.cssRules.length; } catch { return 0; } };
+  const styleCounts = new WeakMap();
+  const vals = new WeakMap(); // last value sent per form field
+
+  function ser(n) {
+    const known = ids.get(n);
+    if (known) return { ref: known };
+    if (n.nodeType === 3) {
+      const id = next++; ids.set(n, id); byId.set(id, n);
+      return { id, t: n.data };
+    }
+    if (n.nodeType !== 1 || skip(n)) return null;
+    const id = next++; ids.set(n, id); byId.set(id, n);
+    const o = { id, tag: n.localName, a: {} };
+    if (n.namespaceURI !== HTML_NS) o.ns = n.namespaceURI;
+    for (const at of n.attributes) {
+      if (!at.name.startsWith('on')) o.a[at.name] = attrValue(n, at.name, at.value);
+    }
+    if (FORM.has(n.tagName)) vals.set(n, o.v = n.value);
+    if (n.tagName === 'STYLE') {
+      o.css = cssOf(n.sheet);
+      styleCounts.set(n, ruleCount(n.sheet));
+    } else {
+      o.c = [...n.childNodes].map(ser).filter(Boolean);
+    }
+    if (n.scrollTop || n.scrollLeft) o.s = [n.scrollTop, n.scrollLeft];
+    return o;
+  }
+
+  function forget(n, dropped) {
+    const id = ids.get(n);
+    if (!id) return;
+    ids.delete(n);
+    byId.delete(id);
+    dropped.push(id);
+    for (const c of n.childNodes) forget(c, dropped);
+  }
+
+  const adoptedCss = () => [...document.adoptedStyleSheets].map(cssOf);
+  let adoptedSig = '';
+  const adoptedSignature = () => document.adoptedStyleSheets.map(ruleCount).join(',');
+
+  function snapshot() {
+    ids = new WeakMap();
+    byId = new Map();
+    adoptedSig = adoptedSignature();
+    emit({ type: 'snapshot', root: ser(document.documentElement), sheets: adoptedCss() });
+    caretSent = gateSent = '';
+    held = [];
+    caretSoon();
+  }
+
+  // The browser's own text caret (CodeMirror in vim insert mode, the note title) is not part of the
+  // page, so the copy can't show it: send where it is, for the copy to draw.
+  let caretSent = '', caretTimer = null;
+  //
+  // Sent as a place in the text, which the viewer measures in its own copy: coordinates from this
+  // page can be off there by a scroll or a line wrap. x, y and h are for when it cannot.
+  // A selection is sent the same way: Obsidian has the browser highlight it (visual mode too),
+  // which is no more part of the page than the caret is.
+  const point = (n, off) => { const id = ids.get(n); return id && (n.nodeType === 3 ? { id, off } : { id, i: off }); };
+  function caret() {
+    const sel = document.getSelection(), el = document.activeElement;
+    if (!sel.rangeCount || !el?.isContentEditable) return null;
+    const range = sel.getRangeAt(0);
+    if (!sel.isCollapsed) {
+      const ends = [point(range.startContainer, range.startOffset), point(range.endContainer, range.endOffset)];
+      return ends.every(Boolean) ? { sel: ends, color: getComputedStyle(el).getPropertyValue('--text-selection') } : null;
+    }
+    // CodeMirror draws its own cursor (vim's block) in its cursor layer; that one is mirrored.
+    if (el.closest('.cm-editor')?.querySelector('.cm-cursorLayer > *')) return null;
+    const color = getComputedStyle(el).caretColor;
+    if (color === 'transparent' || color === 'rgba(0, 0, 0, 0)') return null;
+    let b = range.getClientRects()[0];
+    if (!b) {  // a collapsed range on an empty line has no box; use its line's
+      const n = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+      const r = n.getBoundingClientRect();
+      b = { left: r.left + parseFloat(getComputedStyle(n).paddingLeft), top: r.top, height: r.height };
+    }
+    return { at: point(range.startContainer, range.startOffset), x: b.left, y: b.top, h: b.height, color };
+  }
+  function caretSoon() {
+    caretTimer ??= setTimeout(() => {
+      caretTimer = null;
+      // While input is in flight its ack carries both.
+      if (busy()) return;
+      const c = caret(), sig = JSON.stringify(c), gate = vimGate(), gsig = JSON.stringify(gate);
+      if (sig === caretSent && gsig === gateSent) return;
+      caretSent = sig;
+      gateSent = gsig;
+      emit({ type: 'ops', ops: [{ op: 'caret', c }], gate });
+    }, 0);
+  }
+
+  // ---- What a key typed now will do, for the viewer to draw it before Obsidian answers. ----
+  // The rules that turn this into a verdict are shared with tether: see public/gate.js.
+  let gateSent = '';
+  // Keys Obsidian turns into more than themselves: auto-paired brackets and Markdown, and the
+  // closers it may type over instead of inserting.
+  const PAIRED = { autoPairBrackets: '()[]{}\'"', autoPairMarkdown: '*_`' };
+  const PRINTABLE = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join('');
+  // Suggestion popups that were up when insert mode began; null outside insert mode.
+  let insertPopups = null;
+
+  function vimGate() {
+    const el = document.activeElement, sel = document.getSelection();
+    if (!el?.isContentEditable || !sel.rangeCount) return { mode: 'unknown' };
+    const at = sel.isCollapsed ? where(sel.focusNode, sel.focusOffset) : null;
+    const view = window.app?.workspace.activeEditor?.editor?.cm;
+    // The note title, or an editor without vim: typed text goes in where the caret is.
+    if (view?.contentDOM !== el || !view.cm?.state.vim) return { mode: sel.isCollapsed ? 'insert' : 'other', at };
+    const vim = view.cm.state.vim, is = vim.inputState;
+    const mode = vim.insertMode ? (view.cm.state.overwrite || !sel.isCollapsed ? 'other' : 'insert')
+      : vim.visualMode ? 'other' : 'normal';
+    const pending = !!(is.keyBuffer.length || is.operator || is.motion || is.prefixRepeat.length
+      || is.motionRepeat.length || is.registerName || vim.expectLiteralNext);
+    const popups = [...document.querySelectorAll('.suggestion-container')];
+    insertPopups = mode === 'insert' ? insertPopups ?? new Set(popups) : null;
+    const popup = mode === 'insert' && popups.some(p => !insertPopups.has(p));
+    // The Vimrc Support plugin can map any key in insert mode; its mappings are not read here.
+    const mapped = app.plugins.enabledPlugins.has('obsidian-vimrc-support') ? PRINTABLE
+      : Object.keys(PAIRED).filter(k => app.vault.getConfig(k)).map(k => PAIRED[k]).join('');
+    const reach = mode === 'normal' && !pending ? reachOf(view) : null;
+    const lines = mode === 'normal' && !pending ? linesOf(view) : null;
+    // Enter only splits the line there (minus blanks after the cursor), with no list, quote or
+    // indent to carry on.
+    const line = view.state.doc.lineAt(view.state.selection.main.head);
+    const enter = mode === 'insert' && !/^\s/.test(line.text) && !!plainLine(view, line);
+    return { mode, pending, popup, mapped, reach, lines, enter, at };
+  }
+
+  // Where typed text goes: a text node and offset, or an empty line and a child index in it.
+  function where(n, off) {
+    const id = ids.get(n);
+    if (!id) return null;
+    if (n.nodeType === 3) return { id, off };
+    return n.textContent === '' ? { id, i: off } : null;
+  }
+
+  // In normal mode, the characters on the cursor's line that `h` and `l` reach one per key, and
+  // where vim's block cursor is drawn on each, in its own coordinates. Kept within the text node
+  // the cursor is on: moving onto its edge can make Live Preview show the Markdown it hides next
+  // to it, which moves the text, so edges that are not the line's own are left out.
+  const REACH = 40;
+  function reachOf(view) {
+    const head = view.state.selection.main.head;
+    const cur = view.dom.querySelector('.cm-fat-cursor.cm-cursor-primary');
+    const { node, offset } = view.domAtPos(head);
+    if (!cur || !ids.get(cur) || node.nodeType !== 3 || !ids.get(node)) return null;
+    const line = view.state.doc.lineAt(head), from = head - offset, to = from + node.length;
+    if (view.state.doc.sliceString(from, to) !== node.data) return null;
+    const first = Math.max(from > line.from ? from + 1 : from, head - REACH);
+    const last = Math.min(to < line.to ? to - 2 : to - 1, head + REACH);
+    const top = view.coordsAtPos(head, 1)?.top;
+    const ok = p => p >= first && p <= last && /[\x20-\x7e]/.test(node.data[p - from])
+      && view.coordsAtPos(p, 1)?.top === top;
+    if (!ok(head)) return null;
+    let lo = head, hi = head;
+    while (ok(lo - 1)) lo--;
+    while (ok(hi + 1)) hi++;
+    const dx = parseFloat(cur.style.left) - view.coordsAtPos(head, 1).left;
+    const xs = [];
+    for (let p = lo; p <= hi; p++) xs.push(view.coordsAtPos(p, 1).left + dx);
+    return { lo: 0, at: head - lo, hi: hi - lo, xs, chars: node.data.slice(lo - from, hi - from + 1), cur: ids.get(cur) };
+  }
+
+  // The page's element for `line` if it shows just the line's text: nothing Live Preview hides or
+  // draws, and not a heading, list, quote or code line.
+  function plainLine(view, line) {
+    const { node, offset } = view.domAtPos(line.from);
+    const el = node.nodeType === 3 ? node.parentElement : node.classList?.contains('cm-content') ? node.childNodes[offset] : node;
+    if (!el?.classList?.contains('cm-line') || !ids.get(el) || el.textContent !== line.text || el.querySelector(':not(br)')) return null;
+    return [...el.classList].every(c => c === 'cm-line' || c === 'cm-active') ? el : null;
+  }
+
+  // In normal mode, the lines around the cursor that vim motions are guessed on (`motion` in
+  // public/gate.js); the viewer finds where a character is in its own copy of the line. Only plain
+  // lines, and only a run of them: plain text with nothing Live Preview hides or draws (moving onto
+  // such a line shows its Markdown, which moves the text), ASCII, and all on screen (moving off it
+  // would scroll).
+  const LINES = 3, WIDE = 1000;
+  function linesOf(view) {
+    const { doc } = view.state, head = view.state.selection.main.head, here = doc.lineAt(head);
+    const cur = view.dom.querySelector('.cm-fat-cursor.cm-cursor-primary');
+    if (!cur || !ids.get(cur)) return null;
+    const box = view.scrollDOM.getBoundingClientRect();
+    const plain = n => {
+      const line = doc.line(n), el = plainLine(view, line);
+      if (!el || line.length > WIDE || !/^[\x20-\x7e]*$/.test(line.text)) return null;
+      const r = el.getBoundingClientRect();
+      if (r.top < box.top || r.bottom > box.bottom) return null;
+      return { from: line.from, text: line.text, id: ids.get(el) };
+    };
+    const mid = plain(here.number);
+    if (!mid) return null;
+    const rows = [mid];
+    let at = 0;
+    for (let n = here.number - 1; n >= Math.max(1, here.number - LINES); n--) {
+      const r = plain(n);
+      if (!r) break;
+      rows.unshift(r);
+      at++;
+    }
+    for (let n = here.number + 1; n <= Math.min(doc.lines, here.number + LINES); n++) {
+      const r = plain(n);
+      if (!r) break;
+      rows.push(r);
+    }
+    // The column j and k aim for: vim's own, when the last motion kept one (null: the line's end).
+    const vim = view.cm.state.vim, last = vim.lastMotion?.name, col = head - here.from;
+    const want = last === 'moveByLines' || last === 'moveToEol' ? vim.lastHPos : col;
+    return { rows, at, col, want, head, cur: ids.get(cur) };
+  }
+
+  // The relay calls ack(viewer, seq) once the page has handled that viewer's input `seq`; each
+  // viewer numbers its own input. For an input the viewer guessed it first calls hold(viewer,
+  // seq): changes in between are held back and sent with the ack, in one message, so the viewer
+  // swaps its guess for Obsidian's answer without drawing both.
+  const inputs = new Map();  // viewer -> { holding, applied, acked, timer }
+  let held = [], flushing = false;
+  const busy = () => [...inputs.values()].some(x => x.holding > x.acked);
+  function hold(viewer, seq) {
+    if (!inputs.has(viewer)) inputs.set(viewer, { holding: 0, applied: 0, acked: 0 });
+    const x = inputs.get(viewer);
+    x.holding = Math.max(x.holding, seq);
+    clearTimeout(x.timer);
+    // An ack that never comes must not hold the page's changes back for good.
+    x.timer = setTimeout(() => ack(viewer, x.holding), 500);
+  }
+  function ack(viewer, seq) {
+    if (!inputs.has(viewer)) inputs.set(viewer, { holding: 0, applied: 0, acked: 0 });
+    const x = inputs.get(viewer);
+    x.applied = Math.max(x.applied, seq);
+    if (flushing) return;
+    flushing = true;
+    // CodeMirror draws its cursors and selection in the next frame.
+    requestAnimationFrame(() => setTimeout(flush, 0));
+  }
+  function flush() {
+    flushing = false;
+    const ops = [...held, ...collect(observer.takeRecords())];
+    held = [];
+    const acks = {};
+    for (const [viewer, x] of inputs) {
+      if (x.applied > x.acked) acks[viewer] = x.acked = x.applied;
+      if (x.holding <= x.acked) { clearTimeout(x.timer); inputs.delete(viewer); }
+    }
+    const c = caret(), gate = vimGate();
+    caretSent = JSON.stringify(c);
+    gateSent = JSON.stringify(gate);
+    emit({ type: 'ops', ops: [...ops, { op: 'caret', c }], acks, gate });
+  }
+  document.addEventListener('selectionchange', () => caretSoon());
+  document.addEventListener('focusin', () => caretSoon());
+  document.addEventListener('focusout', () => caretSoon());
+
+  function collect(recs) {
+    const dirty = new Set(), dropped = [], later = [], ops = [];
+    for (const r of recs) {
+      if (r.type === 'childList') {
+        dirty.add(r.target);
+        for (const n of r.removedNodes) if (!n.isConnected) forget(n, dropped);
+      } else {
+        later.push(r);
+      }
+    }
+    for (const p of dirty) {
+      const id = ids.get(p);
+      if (!id || !p.isConnected) continue;
+      if (p.tagName === 'STYLE') ops.push({ op: 'css', id, css: cssOf(p.sheet) });
+      else ops.push({ op: 'kids', id, c: [...p.childNodes].map(ser).filter(Boolean) });
+    }
+    for (const r of later) {
+      const n = r.target, id = ids.get(n);
+      if (!id || !n.isConnected) continue;
+      if (r.type === 'attributes') {
+        if (r.attributeName.startsWith('on')) continue;
+        const v = n.getAttribute(r.attributeName);
+        ops.push({ op: 'attr', id, name: r.attributeName, v: v === null ? null : attrValue(n, r.attributeName, v) });
+      } else if (n.parentNode && n.parentNode.tagName === 'STYLE') {
+        const sid = ids.get(n.parentNode);
+        if (sid) ops.push({ op: 'css', id: sid, css: cssOf(n.parentNode.sheet) });
+      } else {
+        ops.push({ op: 'text', id, t: n.data });
+      }
+    }
+    if (dropped.length) ops.push({ op: 'drop', ids: dropped });
+    return ops;
+  }
+  const observer = new MutationObserver(recs => {
+    const ops = collect(recs);
+    if (busy()) held.push(...ops);
+    else if (ops.length) emit({ type: 'ops', ops });
+    caretSoon();
+  });
+  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+
+  document.addEventListener('input', e => {
+    const id = ids.get(e.target);
+    if (id && FORM.has(e.target.tagName)) {
+      vals.set(e.target, e.target.value);
+      emit({ type: 'ops', ops: [{ op: 'val', id, v: e.target.value }] });
+    }
+  }, true);
+  // A value set from code (PDF++'s zoom and page boxes) fires no event and no mutation.
+  setInterval(() => {
+    const ops = [];
+    for (const el of document.querySelectorAll('input, textarea, select')) {
+      const id = ids.get(el);
+      if (id && vals.get(el) !== el.value) { vals.set(el, el.value); ops.push({ op: 'val', id, v: el.value }); }
+    }
+    if (ops.length) emit({ type: 'ops', ops });
+  }, 500);
+
+  // Scroll moves no DOM, so it is sent on its own, at most once per frame per element.
+  const scrolled = new Set();
+  let scrollTimer = null;
+  document.addEventListener('scroll', e => {
+    scrolled.add(e.target === document ? document.scrollingElement : e.target);
+    scrollTimer ??= setTimeout(() => {
+      scrollTimer = null;
+      const ops = [];
+      for (const el of scrolled) {
+        const id = ids.get(el);
+        if (id) ops.push({ op: 'scroll', id, s: [el.scrollTop, el.scrollLeft] });
+      }
+      scrolled.clear();
+      if (ops.length) emit({ type: 'ops', ops });
+      caretSoon();
+    }, 16);
+  }, true);
+
+  setInterval(() => {
+    const ops = [];
+    const sig = adoptedSignature();
+    if (sig !== adoptedSig) { adoptedSig = sig; ops.push({ op: 'sheets', sheets: adoptedCss() }); }
+    for (const st of document.querySelectorAll('style')) {
+      const id = ids.get(st), count = ruleCount(st.sheet);
+      if (id && styleCounts.get(st) !== count) {
+        styleCounts.set(st, count);
+        ops.push({ op: 'css', id, css: cssOf(st.sheet) });
+      }
+    }
+    if (ops.length) emit({ type: 'ops', ops });
+  }, 1000);
+
+  // Scrolling over the network lags by a round trip, so the viewer scrolls its copy at once and the
+  // real page follows; CodeMirror then renders the lines that came into view.
+  const scrollTo = (id, top, left) => {
+    const el = byId.get(id);
+    if (el) { el.scrollTop = top; el.scrollLeft = left; }
+  };
+
+  // Chromium's scrollbars take 12px from the text; Firefox's and macOS's overlay it, so lines would
+  // wrap differently in the copy and the cursor, selection and clicks would land off the text. No
+  // browser can match a given scrollbar width, so none get one (the rule reaches the copy as well).
+  const noScrollbars = document.createElement('style');
+  noScrollbars.textContent = '* { scrollbar-width: none !important; } ::-webkit-scrollbar { display: none !important; }';
+  // Obsidian rebuilds its <head> while it starts up, so it is put back whenever it goes missing.
+  const keepNoScrollbars = () => { if (!noScrollbars.isConnected) document.head.append(noScrollbars); };
+  keepNoScrollbars();
+  setInterval(keepNoScrollbars, 1000);
+
+  // The canvases on screen and the part of each that shows: a canvas's picture is not in the DOM,
+  // so the relay sends that area as an image (see canvasFrames there).
+  const canvases = () => [...document.querySelectorAll('canvas')].map(c => {
+    const id = ids.get(c), r = c.getBoundingClientRect();
+    const x = Math.max(r.left, 0), y = Math.max(r.top, 0);
+    const w = Math.min(r.right, innerWidth) - x, h = Math.min(r.bottom, innerHeight) - y;
+    return id !== undefined && w >= 1 && h >= 1 && c.checkVisibility()
+      && { id, x, y, w, h, l: x - r.left, t: y - r.top };
+  }).filter(Boolean);
+
+  window.__mirror = { snapshot, scrollTo, hold, ack, canvases };
+  snapshot();
+})();

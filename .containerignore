@@ -1,0 +1,6 @@
+.git
+.vault
+test
+*.md
+.env
+fonts

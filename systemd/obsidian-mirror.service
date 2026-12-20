@@ -1,0 +1,17 @@
+[Unit]
+Description=obsidian-mirror relay (live DOM copy of the headless Obsidian)
+Wants=obsidian-live.service
+After=obsidian-live.service
+# Restarting Obsidian restarts the relay after it. Otherwise the old relay attaches to the new
+# Obsidian first and injects the old page agent, which the new relay then leaves in place.
+PartOf=obsidian-live.service
+
+[Service]
+# HOST, PORT, MIRROR_TOKEN, MIRROR_PROXY_SECRET
+EnvironmentFile=%h/.config/obsidian-mirror/env
+ExecStart=/usr/bin/env node %h/Projects/obsidian-mirror/relay.mjs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

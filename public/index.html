@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Obsidian Mirror</title>
+  <!-- The running Obsidian's own icon, fetched live through the relay like its CSS: nothing of Obsidian is shipped. -->
+  <link rel="icon" href="/res/app/obsidian.md/icon.png">
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #1e1e1e; }
+    iframe { border: 0; width: 100%; height: 100%; display: block; transform-origin: 0 0; }
+    /* A window not shown: still laid out, so it keeps its scroll positions, but not drawn. */
+    iframe.behind { position: absolute; top: 0; left: 0; visibility: hidden; }
+    #tabs { display: flex; gap: 2px; height: 28px; padding: 0 6px; align-items: flex-end; background: #161616; font: 13px system-ui, sans-serif; }
+    #tabs[hidden] { display: none; }
+    #tabs button { all: unset; padding: 5px 12px; color: #aaa; background: #252525; border-radius: 6px 6px 0 0; cursor: pointer; }
+    #tabs button[aria-selected=true] { color: #eee; background: #1e1e1e; }
+    iframe.unstyled { visibility: hidden; }
+    #loading { display: none; position: fixed; inset: 0; align-items: center; justify-content: center; color: #999; font: 14px system-ui, sans-serif; }
+    iframe.unstyled:not(.behind) ~ #loading { display: flex; }
+  </style>
+</head>
+<body>
+  <!-- No allow-scripts: the copied page is inert; only client.js (outside the frame) edits it. -->
+  <!-- Obsidian's windows, when it has more than one (Settings opens in its own). -->
+  <div id="tabs" role="tablist" hidden></div>
+  <iframe id="view" class="unstyled" sandbox="allow-same-origin"></iframe>
+  <div id="loading">Connecting to Obsidian…</div>
+  <script type="module" src="/client.js"></script>
+</body>
+</html>
