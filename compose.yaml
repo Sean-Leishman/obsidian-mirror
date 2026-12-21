@@ -20,6 +20,7 @@ services:
       # Optional: a header secret your reverse proxy sends instead of the token (X-Mirror-Proxy).
       MIRROR_PROXY_SECRET: ${MIRROR_PROXY_SECRET:-}
       OBSIDIAN_VERSION: ${OBSIDIAN_VERSION:-1.15.1}
+      OBSIDIAN_URL: ${OBSIDIAN_URL:-}
     volumes:
       - ${VAULT_PATH:?set VAULT_PATH in .env}:/vault
       # Obsidian itself (downloaded on first start) and its profile.

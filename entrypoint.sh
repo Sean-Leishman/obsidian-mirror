@@ -13,10 +13,10 @@ case "$(uname -m)" in
 esac
 dir="$DATA/obsidian-$OBSIDIAN_VERSION"
 if [ ! -x "$dir/obsidian" ]; then
-  echo "downloading Obsidian $OBSIDIAN_VERSION from obsidianmd/obsidian-releases (by using it you accept https://obsidian.md/terms)"
+  url="${OBSIDIAN_URL:-https://github.com/obsidianmd/obsidian-releases/releases/download/v$OBSIDIAN_VERSION/$asset}"
+  echo "downloading Obsidian $OBSIDIAN_VERSION from $url (by using it you accept https://obsidian.md/terms)"
   mkdir -p "$dir.part"
-  curl -fsSL "https://github.com/obsidianmd/obsidian-releases/releases/download/v$OBSIDIAN_VERSION/$asset" \
-    | tar -xz -C "$dir.part" --strip-components=1
+  curl -fsSL "$url" | tar -xz -C "$dir.part" --strip-components=1
   mv "$dir.part" "$dir"
 fi
 

@@ -44,6 +44,7 @@ no token.
 | `VAULT_PATH` | Required. Your vault folder. |
 | `FONTS_PATH` | Optional. Fonts the container can't download, mounted read-only. |
 | `OBSIDIAN_VERSION` | Obsidian release to download (default `1.15.1`). |
+| `OBSIDIAN_URL` | Optional. Where to get that release's `.tar.gz` instead of GitHub: an internal mirror, or `file:///…` for a file mounted into the container. |
 | `MIRROR_PROXY_SECRET` | Optional. A reverse proxy that sends it in an `X-Mirror-Proxy` header is let in without the token (for single sign-on). |
 
 ### Reaching it from other machines
@@ -60,6 +61,12 @@ Tailscale. Over HTTPS, browsers also accept Brotli, which shrinks the stream abo
   them.
 - **Updating Obsidian:** change `OBSIDIAN_VERSION` and run `podman compose up -d`. Each version is
   downloaded once.
+- **No internet access:** build the image where you have it, then carry it over with
+  `podman save localhost/obsidian-mirror | gzip > om.tar.gz` and `podman load < om.tar.gz`.
+  Download the official `obsidian-<version>.tar.gz` (`-arm64` on ARM) from
+  [obsidianmd/obsidian-releases](https://github.com/obsidianmd/obsidian-releases/releases), mount it
+  (`- ./obsidian-1.15.1.tar.gz:/obsidian.tar.gz:ro` under `volumes:`) and set
+  `OBSIDIAN_URL=file:///obsidian.tar.gz`. Fonts that can't be downloaded go in `FONTS_PATH`.
 - **Logs:** `podman compose logs`. Lines about an X display or GL come from Chromium having no
   screen, and they are harmless.
 
