@@ -4,7 +4,9 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -77,6 +79,7 @@ function connect(target) {
       inject(),
     ]).catch(() => {});
     console.log('attached to', target.url);
+    if (page === conn) fontsCss().catch(() => {});  // ready before the first browser asks
   };
   return conn;
 }
@@ -186,9 +189,27 @@ async function resource(url) {
 
 // Obsidian lays text out with the server's fonts, so the cursor, the selection and clicks are placed
 // by those letter widths. The browser must draw with the same files, not whatever it has locally.
-// id -> file; an id names one version of one file, so browsers may cache it for good.
+// id -> { type, gz() }; an id names one version of one file, so browsers may cache it for good.
 const fontFiles = new Map();
-const gzipped = new Map();
+// A Nerd Font is 14 MB a file (5 zipped), nearly all of it icons and optional letter shapes. fonttools' pyftsubset,
+// where installed, makes two of it: the text (0.5 MB zipped), and the icons, which browsers fetch only for a page that
+// shows one. It takes seconds, so the result is kept. HarfBuzz's hb-subset is faster but lost Iosevka's ligatures.
+const PARTS = ['U+0-DFFF,U+F900-EFFFF', 'U+E000-F8FF,U+F0000-10FFFF'];
+const SLIM = path.join(process.env.DATA || path.join(os.homedir(), '.cache/obsidian-mirror'), 'slim-fonts');
+async function slim(file, id) {
+  if (!/\.(ttf|otf)$/i.test(file) || fs.statSync(file).size < 2e6) return null;
+  try {
+    return await Promise.all(PARTS.map(async (range, i) => {
+      const out = path.join(SLIM, `${id}-${i}.gz`), tmp = `${out}.${process.pid}`;
+      if (fs.existsSync(out)) return out;
+      fs.mkdirSync(SLIM, { recursive: true });
+      await promisify(execFile)('pyftsubset', [file, `--unicodes=${range}`, `--output-file=${tmp}`]);
+      fs.writeFileSync(tmp, zlib.gzipSync(fs.readFileSync(tmp)));
+      fs.renameSync(tmp, out);
+      return out;
+    }));
+  } catch { return null; }
+}
 // Obsidian names some 25 fonts, and each lookup holds up every viewer's input: done once per setting.
 // A font installed later needs a restart of the relay.
 let fonts = { names: null, css: '' };
@@ -197,7 +218,10 @@ async function fontsCss() {
   const r = await page.send('Runtime.evaluate', { returnByValue: true, expression:
     `(s => ['--font-text', '--font-monospace', '--font-interface'].map(v => s.getPropertyValue(v)).join(','))(getComputedStyle(document.body))` });
   const asked = String(r.result.value);
-  if (asked === fonts.names) return fonts.css;
+  if (asked !== fonts.names) fonts = { names: asked, css: fontRules(asked) };
+  return fonts.css;
+}
+async function fontRules(asked) {
   const names = new Set(asked.split(',').map(n => n.trim().replace(/^["']|["']$/g, '')).filter(Boolean));
   const rules = [];
   for (const name of names) {
@@ -209,12 +233,19 @@ async function fontsCss() {
       const [weight, slant, file] = line.split('|');
       const w = weight.match(/\d+/g).map(Number).map(cssWeight).join(' ');
       const id = crypto.createHash('sha1').update(`${file}:${fs.statSync(file).mtimeMs}`).digest('hex').slice(0, 16);
-      fontFiles.set(id, file);
-      rules.push(`@font-face { font-family: ${JSON.stringify(name)}; src: url(/font/${id}); font-weight: ${w}; font-style: ${+slant > 0 ? 'italic' : 'normal'}; }`);
+      const type = TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream', parts = await slim(file, id);
+      const add = (key, gz, range) => {
+        fontFiles.set(key, { type, gz });
+        rules.push(`@font-face { font-family: ${JSON.stringify(name)}; src: url(/font/${key}); font-weight: ${w}; font-style: ${+slant > 0 ? 'italic' : 'normal'};${range} }`);
+      };
+      if (parts) parts.forEach((f, i) => add(`${id}_${i}`, () => fs.readFileSync(f), ` unicode-range: ${PARTS[i]};`));
+      else {
+        let gz;
+        add(id, () => gz ??= zlib.gzipSync(fs.readFileSync(file)), '');
+      }
     }
   }
-  fonts = { names: asked, css: rules.join('\n') };
-  return fonts.css;
+  return rules.join('\n');
 }
 
 const cookieToken = req => /(?:^|;\s*)mt=([^;]+)/.exec(req.headers.cookie || '')?.[1];
@@ -348,15 +379,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/css' });
       return res.end(css);
     }
-    const file = fontFiles.get(url.pathname.match(/^\/font\/(\w+)$/)?.[1]);
-    if (file) {
-      // Nerd Fonts are ~14 MB a file; gzip takes that to ~5 MB, fetched once per browser.
-      if (!gzipped.has(file)) gzipped.set(file, zlib.gzipSync(fs.readFileSync(file)));
-      res.writeHead(200, {
-        'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream',
-        'content-encoding': 'gzip', 'cache-control': 'private, max-age=31536000, immutable',
-      });
-      return res.end(gzipped.get(file));
+    const font = fontFiles.get(url.pathname.match(/^\/font\/(\w+)$/)?.[1]);
+    if (font) {
+      res.writeHead(200, { 'content-type': font.type, 'content-encoding': 'gzip', 'cache-control': 'private, max-age=31536000, immutable' });
+      return res.end(font.gz());
     }
     const m = url.pathname.match(/^\/res\/(?:([0-9a-f]{8})\/)?(app|file)\/(.*)$/);
     if (m && page) {

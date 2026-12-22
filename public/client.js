@@ -56,6 +56,8 @@ let fontsCss = '';
 const adopt = c => { c.doc.adoptedStyleSheets = [...c.sheets, ...c.fonts, ...c.inert]; };
 const setSheets = list => { cur.sheets = sheetsFrom(list); adopt(cur); };
 const loadFonts = () => fetch('/fonts.css').then(r => r.ok ? r.text() : '').then(css => {
+  // Set again, the same sheet would have the browser fetch the fonts again.
+  if (css === fontsCss) return;
   fontsCss = css;
   for (const c of [initial, ...copies.values()]) {
     if (!c.inert) continue;
@@ -235,7 +237,7 @@ function load(msg) {
   nodes = cur.nodes = new Map();
   doc.replaceChild(build(msg.root), doc.documentElement);
   cur.inert ??= sheetsFrom([INERT]);
-  cur.fonts = sheetsFrom([fontsCss]);
+  if (!cur.fonts.length) cur.fonts = sheetsFrom([fontsCss]);
   setSheets(msg.sheets);
   loadFonts();
   cur.styled = true;
