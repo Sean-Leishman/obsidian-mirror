@@ -324,7 +324,7 @@ function behind(w, msg) {
   use(back);
 }
 
-// Obsidian has one window, sized by whichever viewer opened or resized last. A viewer whose window
+// Obsidian has one window, sized by whichever viewer was used last (see claim). A viewer whose window
 // differs draws the page at Obsidian's size, scaled to fit: any other size would lay text out
 // differently from where Obsidian puts the cursor, the selection and clicks.
 let shown = null;
@@ -341,6 +341,18 @@ const sendViewport = () => fetch('/viewport', {
   method: 'POST',
   body: JSON.stringify({ width: innerWidth, height: innerHeight - tabsEl.offsetHeight }),
 });
+
+// Using this device takes the size back from another one.
+let claimed = 0;
+function claim(e) {
+  // Browsers also report a resting mouse when the page under it changes, as it does when another device takes over.
+  if (e.type === 'mousemove' && !e.movementX && !e.movementY) return;
+  if (document.hidden || !shown || performance.now() - claimed < 1000) return;
+  if (shown.width === innerWidth && shown.height === innerHeight - tabsEl.offsetHeight) return;
+  claimed = performance.now();
+  sendViewport();
+}
+document.addEventListener('visibilitychange', claim);
 
 // ---- Obsidian's windows (Settings opens in its own) as tabs above the copy, one shown at a time. ----
 const tabsEl = document.getElementById('tabs');
@@ -506,6 +518,7 @@ function key(e, down) {
 }
 // Keys can arrive at a frame or, before it has focus, at this page.
 function keysFrom(w) {
+  for (const t of ['focus', 'mousemove', 'touchstart', 'keydown']) w.addEventListener(t, claim, true);
   w.addEventListener('keydown', e => key(e, true), true);
   w.addEventListener('keyup', e => key(e, false), true);
   w.addEventListener('compositionend', e => e.data && post({ kind: 'text', text: e.data, seq: blind = number() }), true);
