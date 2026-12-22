@@ -96,6 +96,14 @@ for (const d of [100, -100]) await wheel(d);
 await sleep(300);
 await at100('the viewer');
 
+// 4. Both stay there when a tooltip comes and goes, and in a viewer that opens the page only now.
+await real.ev(`void (window.tip = document.body.appendChild(document.createElement('div')))`); await sleep(300);
+await at100('before a tooltip, the viewer');
+await real.ev(`window.tip.remove()`); await sleep(300);
+for (const url of ['about:blank', `${RELAY}/?token=${process.env.MIRROR_TOKEN}`]) await viewer.send('Page.navigate', { url });
+await sleep(5000);
+await at100('before the page was opened, Obsidian');
+
 await real.ev(`(f => f && app.vault.delete(f))(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}))`);
 console.log(failed ? `${failed} of ${places} places wrong` : `all ${places} places right`);
 process.exit(failed ? 1 : 0);

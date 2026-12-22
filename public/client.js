@@ -94,7 +94,7 @@ function settle() {
 // since, keeps the text in its own view in place: `hold` before a message is applied, `keep` after.
 let held = null;
 function hold() {
-  if (!hand?.n.isConnected || performance.now() - hand.at > 200 + (srtt ?? 0)) return null;
+  if (!hand?.n.isConnected || !hand.n.classList.contains('cm-scroller') || performance.now() - hand.at > 200 + (srtt ?? 0)) return null;
   const n = hand.n, b = n.getBoundingClientRect(), e = doc.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
   if (!e || !n.contains(e) || e.closest('.cm-gap') || e.offsetHeight > n.clientHeight) return null;
   return { n, e, y: e.getBoundingClientRect().top };
@@ -105,10 +105,11 @@ function keep() {
   held = null;
 }
 
-// Scroll positions only stick once the element is laid out.
+// Scroll positions only stick once the element is laid out, so not before its page's stylesheets are in.
+const loading = new Map();  // document -> its latest load
 function applyScrolls() {
-  const pending = scrolls;
-  scrolls = [];
+  const pending = scrolls.filter(([n]) => !loading.has(n.ownerDocument));
+  scrolls = scrolls.filter(([n]) => loading.has(n.ownerDocument));
   requestAnimationFrame(() => {
     for (const [n, [top, left], from] of pending) {
       if (from) {
@@ -145,7 +146,19 @@ function drawCaret(c) {
 }
 
 const apply = {
-  kids: ({ id, c }) => nodes.get(id)?.replaceChildren(...c.map(build).filter(Boolean)),
+  // Children that stay are left in place: one taken out and put back loses every scroll position inside
+  // it, and a tooltip is a new child of <body>, next to all the panes.
+  kids: ({ id, c }) => {
+    const p = nodes.get(id);
+    if (!p) return;
+    const want = new Set(c.map(build).filter(Boolean));
+    for (const k of [...p.childNodes]) if (!want.has(k)) k.remove();
+    let at = p.firstChild;
+    for (const k of want) {
+      if (k === at) at = at.nextSibling;
+      else p.insertBefore(k, at);
+    }
+  },
   attr: ({ id, name, v }) => {
     const n = nodes.get(id);
     if (!n) return;
@@ -225,14 +238,22 @@ function load(msg) {
   cur.fonts = sheetsFrom([fontsCss]);
   setSheets(msg.sheets);
   loadFonts();
-  if (!cur.styled) { cur.styled = true; reveal(cur); }
+  cur.styled = true;
+  reveal(cur);
 }
 // Until its stylesheets (app.css, through /res/) arrive, a copy is raw HTML: it stays hidden, with
 // the loading note showing through, so a first load or a new window never flashes unstyled.
 function reveal(c) {
   const links = [...c.doc.querySelectorAll('link[rel=stylesheet]')].filter(l => !l.sheet);
   const loaded = links.map(l => new Promise(r => { l.addEventListener('load', r, { once: true }); l.addEventListener('error', r, { once: true }); }));
-  Promise.race([Promise.all(loaded), new Promise(r => setTimeout(r, 3000))]).then(() => c.frame.classList.remove('unstyled'));
+  const all = Promise.race([Promise.all(loaded), new Promise(r => setTimeout(r, 3000))]);
+  loading.set(c.doc, all);
+  all.then(() => {
+    c.frame.classList.remove('unstyled');
+    if (loading.get(c.doc) !== all) return;
+    loading.delete(c.doc);
+    applyScrolls();
+  });
 }
 
 // A canvas's picture, which the DOM copy cannot carry: the relay sends the part on screen as an
