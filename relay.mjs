@@ -188,11 +188,16 @@ async function resource(url) {
 // id -> file; an id names one version of one file, so browsers may cache it for good.
 const fontFiles = new Map();
 const gzipped = new Map();
+// Obsidian names some 25 fonts, and each lookup holds up every viewer's input: done once per setting.
+// A font installed later needs a restart of the relay.
+let fonts = { names: null, css: '' };
 const cssWeight = w => [100, 200, 300, 400, 500, 600, 700, 800, 900][[0, 40, 50, 80, 100, 180, 200, 205, 210].findIndex(x => w <= x)] ?? 900;
 async function fontsCss() {
   const r = await page.send('Runtime.evaluate', { returnByValue: true, expression:
     `(s => ['--font-text', '--font-monospace', '--font-interface'].map(v => s.getPropertyValue(v)).join(','))(getComputedStyle(document.body))` });
-  const names = new Set(String(r.result.value).split(',').map(n => n.trim().replace(/^["']|["']$/g, '')).filter(Boolean));
+  const asked = String(r.result.value);
+  if (asked === fonts.names) return fonts.css;
+  const names = new Set(asked.split(',').map(n => n.trim().replace(/^["']|["']$/g, '')).filter(Boolean));
   const rules = [];
   for (const name of names) {
     let out = '';
@@ -207,7 +212,8 @@ async function fontsCss() {
       rules.push(`@font-face { font-family: ${JSON.stringify(name)}; src: url(/font/${id}); font-weight: ${w}; font-style: ${+slant > 0 ? 'italic' : 'normal'}; }`);
     }
   }
-  return rules.join('\n');
+  fonts = { names: asked, css: rules.join('\n') };
+  return fonts.css;
 }
 
 const cookieToken = req => /(?:^|;\s*)mt=([^;]+)/.exec(req.headers.cookie || '')?.[1];

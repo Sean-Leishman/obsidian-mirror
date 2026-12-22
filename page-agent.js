@@ -130,6 +130,7 @@
       caretTimer = null;
       // While input is in flight its ack carries both.
       if (busy()) return;
+      if (held.length) release();  // the caret may be in text not sent yet
       const c = caret(), sig = JSON.stringify(c), gate = vimGate(), gsig = JSON.stringify(gate);
       if (sig === caretSent && gsig === gateSent) return;
       caretSent = sig;
@@ -344,11 +345,24 @@
     return ops;
   }
   const observer = new MutationObserver(recs => {
-    const ops = collect(recs);
-    if (busy()) held.push(...ops);
-    else if (ops.length) emit({ type: 'ops', ops });
+    held.push(...collect(recs));
+    // While a viewer scrolls, CodeMirror draws new lines and then shifts the scroll by what it had
+    // misjudged their height, all in one frame: sent once that frame is done, in one message, or the
+    // viewer would show the text out of place in between.
+    if (performance.now() < scrollingUntil) releasing ??= setTimeout(release, 0);
+    else release();
     caretSoon();
   });
+  let releasing = null;
+  function release() {
+    clearTimeout(releasing);
+    releasing = null;
+    if (busy()) return;  // the ack takes them along
+    if (performance.now() < scrollingUntil) scrolled.add(scrolling);
+    const ops = [...held, ...scrollOps()];
+    held = [];
+    if (ops.length) emit({ type: 'ops', ops });
+  }
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
 
   document.addEventListener('input', e => {
@@ -371,20 +385,23 @@
   // Scroll moves no DOM, so it is sent on its own, at most once per frame per element.
   const scrolled = new Set();
   let scrollTimer = null;
+  // Each says where the element is, and for the viewer that scrolled it last, where it was before: the
+  // same place if this is only that viewer's own scroll, another if Obsidian moved it from there.
+  function scrollOps() {
+    const ops = [];
+    for (const el of scrolled) {
+      const id = ids.get(el), s = [el.scrollTop, el.scrollLeft], p = placed.get(el);
+      if (p) placed.set(el, { at: s, viewer: p.viewer });
+      if (id) ops.push({ op: 'scroll', id, s, by: p?.viewer, from: p?.at });
+    }
+    scrolled.clear();
+    return ops;
+  }
   document.addEventListener('scroll', e => {
     scrolled.add(e.target === document ? document.scrollingElement : e.target);
     scrollTimer ??= setTimeout(() => {
       scrollTimer = null;
-      const ops = [];
-      for (const el of scrolled) {
-        const id = ids.get(el);
-        const s = [el.scrollTop, el.scrollLeft], p = placed.get(el);
-        // Still where a viewer put it: that viewer is there already. Anywhere else, Obsidian moved it.
-        const by = p && Math.abs(p.top - s[0]) < 1 && Math.abs(p.left - s[1]) < 1 ? p.viewer : undefined;
-        if (!by) placed.delete(el);
-        if (id) ops.push({ op: 'scroll', id, s, by });
-      }
-      scrolled.clear();
+      const ops = scrollOps();
       if (ops.length) emit({ type: 'ops', ops });
       caretSoon();
     }, 16);
@@ -406,10 +423,16 @@
 
   // Scrolling over the network lags by a round trip, so the viewer scrolls its copy at once and the
   // real page follows; CodeMirror then renders the lines that came into view.
-  const placed = new WeakMap();  // element -> where a viewer last scrolled it, and which viewer
+  const placed = new WeakMap();  // element a viewer scrolled -> where it is since, and which viewer
+  let scrolling = null, scrollingUntil = 0;  // the element a viewer scrolled last, and until when it counts as scrolling
   const scrollTo = (id, top, left, viewer) => {
     const el = byId.get(id);
-    if (el) { el.scrollTop = top; el.scrollLeft = left; placed.set(el, { top, left, viewer }); }
+    if (!el) return;
+    el.scrollTop = top;
+    el.scrollLeft = left;
+    placed.set(el, { at: [top, left], viewer });
+    scrolling = el;
+    scrollingUntil = performance.now() + 300;
   };
 
   // Chromium's scrollbars take 12px from the text; Firefox's and macOS's overlay it, so lines would

@@ -67,16 +67,24 @@ const loadFonts = () => fetch('/fonts.css').then(r => r.ok ? r.text() : '').then
   }
 }).catch(() => {});
 
-// Positions set here from Obsidian's reports, whose scroll events must not be sent back.
+// Where Obsidian's report last put an element here: the scroll event that follows must not be sent back.
 const appliedScrolls = new WeakMap();
 const posKey = (top, left) => `${top},${left}`;
+const near = (a, b) => Math.abs(a[0] - b[0]) < 1 && Math.abs(a[1] - b[1]) < 1;
 
 // Scroll positions only stick once the element is laid out.
 function applyScrolls() {
   const pending = scrolls;
   scrolls = [];
   requestAnimationFrame(() => {
-    for (const [n, [top, left]] of pending) {
+    for (const [n, [top, left], from] of pending) {
+      // Obsidian moved it from where this viewer had it (its guess at the height of lines not drawn yet
+      // was off), and the viewer has scrolled on since: shift by as much. Obsidian hears of the result.
+      if (from && !near([n.scrollTop, n.scrollLeft], from)) {
+        n.scrollTop += top - from[0];
+        n.scrollLeft += left - from[1];
+        continue;
+      }
       n.scrollTop = top;
       n.scrollLeft = left;
       appliedScrolls.set(n, posKey(n.scrollTop, n.scrollLeft));
@@ -114,9 +122,12 @@ const apply = {
   text: ({ id, t }) => { const n = nodes.get(id); if (n) n.data = t; },
   css: ({ id, css }) => { const n = nodes.get(id); if (n) n.textContent = css; },
   val: ({ id, v }) => { const n = nodes.get(id); if (n) n.value = v; },
-  // One this viewer scrolled itself comes back only as an echo: applying it mid-scroll would jump
-  // back to where the scroll was.
-  scroll: ({ id, s, by }) => { const n = nodes.get(id); if (n && by !== viewer) scrolls.push([n, s]); },
+  // This viewer's own scroll comes back only as an echo: applying it mid-scroll would jump back to
+  // where the scroll was.
+  scroll: ({ id, s, by, from }) => {
+    const n = nodes.get(id), mine = by === viewer;
+    if (n && !(mine && near(s, from))) scrolls.push([n, s, mine && from]);
+  },
   sheets: ({ sheets }) => setSheets(sheets),
   caret: ({ c }) => setCaret(serverCaret = c),
   drop: ({ ids }) => { for (const id of ids) nodes.delete(id); },
@@ -386,6 +397,7 @@ function wire(win) {
     if (caretWant) setCaret(caretWant);
     const id = idOf.get(n), pos = posKey(n.scrollTop, n.scrollLeft);
     if (!id || appliedScrolls.get(n) === pos) return;
+    appliedScrolls.delete(n);  // scrolled away by hand: coming back to that place is news to Obsidian
     post({ kind: 'scroll', id, top: n.scrollTop, left: n.scrollLeft });
   }, true);
   // Links, menus, drags and form controls in the copy would act locally; the real app handles them.

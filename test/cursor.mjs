@@ -84,9 +84,17 @@ const wheel = async d => { await viewer.send('Input.dispatchMouseEvent', { type:
 await real.ev(`void (document.querySelector('${SC}').scrollTop = 0)`); await sleep(300);
 for (const d of [100, 100, 100]) await wheel(d);
 for (const top of [250, 100]) { await real.ev(`void (document.querySelector('${SC}').scrollTop = ${top})`); await sleep(300); }
-const [r, c] = [await real.ev(`document.querySelector('${SC}').scrollTop`), await viewer.ev(`${DOC}.querySelector('${SC}').scrollTop`)];
-places++;
-if (r !== 100 || c !== r) fail(`Obsidian scrolled back to 100: it is at ${r}, the copy at ${c}`);
+const at100 = async what => {
+  const [r, c] = [await real.ev(`document.querySelector('${SC}').scrollTop`), await viewer.ev(`${DOC}.querySelector('${SC}').scrollTop`)];
+  places++;
+  if (r !== 100 || c !== r) fail(`${what} scrolled back to 100: Obsidian is at ${r}, the copy at ${c}`);
+};
+await at100('Obsidian');
+
+// 3. And the viewer, with the wheel, to where Obsidian last scrolled.
+for (const d of [100, -100]) await wheel(d);
+await sleep(300);
+await at100('the viewer');
 
 await real.ev(`(f => f && app.vault.delete(f))(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}))`);
 console.log(failed ? `${failed} of ${places} places wrong` : `all ${places} places right`);
