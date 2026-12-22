@@ -1,8 +1,8 @@
 // Rebuilds Obsidian's page inside the iframe from the relay's snapshot + change stream.
-import { gateOf, verdict, motion } from './gate.js';
+import { gateOf, verdict, motion, within } from './gate.js';
 
 // One frame per Obsidian window (see Windows below); these name the one being drawn into.
-let frame = document.getElementById('view'), doc = frame.contentDocument, win = frame.contentWindow;
+let frame = document.getElementById('view'), doc, win;
 let nodes = new Map();
 const idOf = new WeakMap();
 let scrolls = [];
@@ -34,7 +34,9 @@ const sheetsFrom = list => list.map(css => {
   return s;
 });
 // The copy must not react to input itself: no local selection or caret, only what Obsidian draws.
-const INERT = `* { user-select: none !important; caret-color: transparent !important; }
+// Chromium on Linux may round letter widths to whole pixels, which Obsidian's headless page does not:
+// text in headings and tags would drift off the cursor.
+const INERT = `* { user-select: none !important; caret-color: transparent !important; text-rendering: geometricPrecision !important; }
   .mirror-caret { position: fixed; width: 2px; pointer-events: none; z-index: 2147483647; animation: mirror-blink 1.2s steps(1) infinite; }
   .mirror-sel { position: fixed; pointer-events: none; z-index: 2147483646; }
   @keyframes mirror-blink { 50% { opacity: 0; } }
@@ -65,9 +67,6 @@ const loadFonts = () => fetch('/fonts.css').then(r => r.ok ? r.text() : '').then
   }
 }).catch(() => {});
 
-// Positions this copy scrolled to by itself and sent to Obsidian: when Obsidian reports one of them
-// back it is only an echo, and applying it mid-scroll would jump back to where the scroll was.
-const sentScrolls = new WeakMap();
 // Positions set here from Obsidian's reports, whose scroll events must not be sent back.
 const appliedScrolls = new WeakMap();
 const posKey = (top, left) => `${top},${left}`;
@@ -78,7 +77,6 @@ function applyScrolls() {
   scrolls = [];
   requestAnimationFrame(() => {
     for (const [n, [top, left]] of pending) {
-      if (sentScrolls.get(n)?.includes(posKey(top, left))) continue;
       n.scrollTop = top;
       n.scrollLeft = left;
       appliedScrolls.set(n, posKey(n.scrollTop, n.scrollLeft));
@@ -116,7 +114,9 @@ const apply = {
   text: ({ id, t }) => { const n = nodes.get(id); if (n) n.data = t; },
   css: ({ id, css }) => { const n = nodes.get(id); if (n) n.textContent = css; },
   val: ({ id, v }) => { const n = nodes.get(id); if (n) n.value = v; },
-  scroll: ({ id, s }) => { const n = nodes.get(id); if (n) scrolls.push([n, s]); },
+  // One this viewer scrolled itself comes back only as an echo: applying it mid-scroll would jump
+  // back to where the scroll was.
+  scroll: ({ id, s, by }) => { const n = nodes.get(id); if (n && by !== viewer) scrolls.push([n, s]); },
   sheets: ({ sheets }) => setSheets(sheets),
   caret: ({ c }) => setCaret(serverCaret = c),
   drop: ({ ids }) => { for (const id of ids) nodes.delete(id); },
@@ -205,10 +205,18 @@ function showPicture(n) {
 // own, all kept up to date, one shown: switching needs nothing from the network (Main's snapshot is
 // about 1 MB), and a hidden frame keeps its styles and scroll positions.
 const copies = new Map();
-const makeCopy = f => ({ frame: f, doc: f.contentDocument, win: f.contentWindow, nodes: new Map(), sheets: [], fonts: [], inert: null, caret: null, caretEl: null, selEls: [] });
+const makeCopy = f => {
+  // An empty frame has no doctype, so it would lay out in quirks mode, where a line without text (a
+  // code fence Live Preview hides) is shorter than in Obsidian and all the text below it is too high.
+  f.contentDocument.open();
+  f.contentDocument.write('<!doctype html>');
+  f.contentDocument.close();
+  return { frame: f, doc: f.contentDocument, win: f.contentWindow, nodes: new Map(), sheets: [], fonts: [], inert: null, caret: null, caretEl: null, selEls: [] };
+};
 const initial = makeCopy(frame);
-let cur = initial;
+let cur;
 function use(c) { cur = c; ({ frame, doc, win, nodes } = c); }
+use(initial);
 function copyFor(w) {
   if (copies.has(w)) return copies.get(w);
   let c = initial;
@@ -378,8 +386,6 @@ function wire(win) {
     if (caretWant) setCaret(caretWant);
     const id = idOf.get(n), pos = posKey(n.scrollTop, n.scrollLeft);
     if (!id || appliedScrolls.get(n) === pos) return;
-    const sent = sentScrolls.get(n) || [];
-    sentScrolls.set(n, [...sent.slice(-31), pos]);
     post({ kind: 'scroll', id, top: n.scrollTop, left: n.scrollLeft });
   }, true);
   // Links, menus, drags and form controls in the copy would act locally; the real app handles them.
@@ -471,9 +477,10 @@ function predict(e, seq) {
     v = from && motion(key, from, state.lines.rows) ? 'move' : 'hold';
     why = 'normal mode, motion gate';
   } else if (!why && (key !== 'Enter' || state.enter)) {
-    const moved = guesses.reduce((n, g) => n + (g.v === 'right') - (g.v === 'left'), 0);
-    const now = state.reach ? { ...state, reach: { ...state.reach, at: state.reach.at + moved } } : state;
+    const at = guesses.reduce((at, g) => reached(state.reach, at, g), state.reach?.at);
+    const now = state.reach ? { ...state, reach: { ...state.reach, at } } : state;
     v = verdict(gateOf(now), key, now);
+    if (gateOf(now) === 'motion' && within(state.reach, at, key) !== null) v = 'word';
     why = `${now.mode} mode, ${gateOf(now)} gate`;
   } else why ||= 'Enter outside normal mode';
   if (key) tally.keys++;
@@ -524,7 +531,7 @@ function guess() {
     let ok;
     if (g.v === 'show') ok = at = at && type(at, g.key);
     else if (g.v === 'move') { const from = pos; ok = (pos = pos && motion(g.key, pos, state.lines.rows)) && moveTo(from, pos); }
-    else ok = moveCursor(col += g.v === 'right' ? 1 : -1);
+    else ok = (col = reached(state.reach, col, g)) !== null && moveCursor(col);
     if (!ok) break;
     kept++;
   }
@@ -569,10 +576,15 @@ function moved(s, list) {
   return p;
 }
 
+// The same in the stretch of the line the agent measured (`reach`), for a line that is not in `lines`.
+const reached = (reach, at, g) => g.v === 'word' ? within(reach, at, g.key) : at + (g.v === 'right') - (g.v === 'left');
+
 // Vim's block cursor from `from` to `to` among the lines the agent reported: moved by as much as
 // the two characters are apart in this copy.
 function moveTo(from, to) {
   const L = state.lines, r = L.rows[to.row], el = nodes.get(L.cur), t = el?.firstChild;
+  // On a tab (a nested list's indent) Obsidian draws the cursor somewhere along it.
+  if ([from, to].some(p => L.rows[p.row].text[p.col] === '\t')) return false;
   const a = charBox(from), b = charBox(to);
   if (!a || !b || !el || t?.nodeType !== 3) return false;
   const [left, top, data] = [el.style.left, el.style.top, t.data];
@@ -589,8 +601,10 @@ function charBox({ row, col }) {
   const r = state.lines.rows[row], line = nodes.get(r?.id);
   if (!line?.isConnected) return null;
   const probe = r.text ? null : line.insertBefore(doc.createTextNode('x'), line.firstChild);
-  const text = line.firstChild;
-  if (text?.nodeType !== 3 || text.data !== (r.text || 'x') || col >= text.length) { probe?.remove(); return null; }
+  const texts = doc.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+  let text = line.textContent === (r.text || 'x') ? texts.nextNode() : null;
+  while (text && col >= text.length) { col -= text.length; text = texts.nextNode(); }
+  if (!text) { probe?.remove(); return null; }
   const at = doc.createRange();
   at.setStart(text, col);
   at.setEnd(text, col + 1);
@@ -675,6 +689,9 @@ function locate(p) {
   r.setStart(p.el, p.i);
   const b = r.getClientRects()[0];
   if (b) return { x: b.left, y: b.top, h: b.height };
+  // After a widget (a link's icon) it has none: it is where the widget ends.
+  const w = p.el.childNodes[p.i - 1]?.getClientRects?.()[0];
+  if (w) return { x: w.right, y: w.top, h: w.height };
   // An empty line has no box for the caret; use the line's.
   const e = p.el.getBoundingClientRect();
   return { x: e.left + parseFloat(win.getComputedStyle(p.el).paddingLeft), y: e.top, h: e.height };

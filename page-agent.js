@@ -32,7 +32,8 @@
     return rw(value);
   };
   const cssOf = sheet => {
-    try { return rw([...sheet.cssRules].map(r => r.cssText).join('\n')); } catch { return ''; }
+    // MathJax names its fonts by a path from Obsidian's root, which here would be the relay's.
+    try { return rw([...sheet.cssRules].map(r => r.cssText).join('\n').replace(/\burl\((["']?)\/(?!\/)/g, 'url($1app://obsidian.md/')); } catch { return ''; }
   };
   // Rule counts, to notice CSS inserted with insertRule (CodeMirror does this), which fires no mutation.
   const ruleCount = sheet => { try { return sheet.cssRules.length; } catch { return 0; } };
@@ -95,7 +96,15 @@
   // page can be off there by a scroll or a line wrap. x, y and h are for when it cannot.
   // A selection is sent the same way: Obsidian has the browser highlight it (visual mode too),
   // which is no more part of the page than the caret is.
-  const point = (n, off) => { const id = ids.get(n); return id && (n.nodeType === 3 ? { id, off } : { id, i: off }); };
+  const point = (...at) => { const [n, off] = inText(...at), id = ids.get(n); return id && (n.nodeType === 3 ? { id, off } : { id, i: off }); };
+  // CodeMirror often leaves the caret between a line's children, where it has no box and no text to
+  // type into: the same place as the end of the text before it, unless a widget ends there.
+  function inText(n, off) {
+    if (n.nodeType === 3) return [n, off];
+    let c = n.childNodes[off - 1];
+    while (c?.nodeType === 1 && c.isContentEditable) c = c.lastChild;
+    return c?.nodeType === 3 ? [c, c.length] : [n, off];
+  }
   function caret() {
     const sel = document.getSelection(), el = document.activeElement;
     if (!sel.rangeCount || !el?.isContentEditable) return null;
@@ -167,8 +176,8 @@
   }
 
   // Where typed text goes: a text node and offset, or an empty line and a child index in it.
-  function where(n, off) {
-    const id = ids.get(n);
+  function where(...at) {
+    const [n, off] = inText(...at), id = ids.get(n);
     if (!id) return null;
     if (n.nodeType === 3) return { id, off };
     return n.textContent === '' ? { id, i: off } : null;
@@ -201,29 +210,39 @@
     return { lo: 0, at: head - lo, hi: hi - lo, xs, chars: node.data.slice(lo - from, hi - from + 1), cur: ids.get(cur) };
   }
 
-  // The page's element for `line` if it shows just the line's text: nothing Live Preview hides or
-  // draws, and not a heading, list, quote or code line.
-  function plainLine(view, line) {
+  // The page's element for `line` if it shows just the line's text: nothing Live Preview hides or draws.
+  function shownLine(view, line) {
     const { node, offset } = view.domAtPos(line.from);
-    const el = node.nodeType === 3 ? node.parentElement : node.classList?.contains('cm-content') ? node.childNodes[offset] : node;
-    if (!el?.classList?.contains('cm-line') || !ids.get(el) || el.textContent !== line.text || el.querySelector(':not(br)')) return null;
-    return [...el.classList].every(c => c === 'cm-line' || c === 'cm-active') ? el : null;
+    const at = node.nodeType === 3 ? node.parentElement : node === view.contentDOM ? node.childNodes[offset] : node;
+    const el = at?.closest?.('.cm-line');
+    return el && ids.get(el) && el.textContent === line.text ? el : null;
   }
+  const kindOf = el => [...el.classList].filter(c => c !== 'cm-active').join(' ');
+  // One that is not a heading, list, quote or code line either.
+  function plainLine(view, line) {
+    const el = shownLine(view, line);
+    return el && !el.querySelector(':not(br)') && kindOf(el) === 'cm-line' ? el : null;
+  }
+  // Inline Markdown and HTML, which Live Preview shows only while the cursor is on it: a motion on
+  // its line can move the text. The marks that open a line stay as long as the cursor is on the line.
+  const INLINE = '[class*="cm-formatting-"]:not(.cm-formatting-list, .cm-formatting-quote, .cm-formatting-header), .cm-tag';
 
   // In normal mode, the lines around the cursor that vim motions are guessed on (`motion` in
-  // public/gate.js); the viewer finds where a character is in its own copy of the line. Only plain
-  // lines, and only a run of them: plain text with nothing Live Preview hides or draws (moving onto
-  // such a line shows its Markdown, which moves the text), ASCII, and all on screen (moving off it
-  // would scroll).
+  // public/gate.js); the viewer finds where a character is in its own copy of the line. Only a run of
+  // lines of one kind (paragraph, list level, code) that show their text as written: moving onto any
+  // other shows its Markdown, which moves the text. ASCII, with the dashes, quotes, arrows and signs
+  // vim also counts as punctuation, and all on screen (moving off it would scroll).
   const LINES = 3, WIDE = 1000;
   function linesOf(view) {
     const { doc } = view.state, head = view.state.selection.main.head, here = doc.lineAt(head);
     const cur = view.dom.querySelector('.cm-fat-cursor.cm-cursor-primary');
     if (!cur || !ids.get(cur)) return null;
     const box = view.scrollDOM.getBoundingClientRect();
+    let kind = null;
     const plain = n => {
-      const line = doc.line(n), el = plainLine(view, line);
-      if (!el || line.length > WIDE || !/^[\x20-\x7e]*$/.test(line.text)) return null;
+      const line = doc.line(n), el = shownLine(view, line);
+      if (!el || line.length > WIDE || !/^[\t\x20-\x7e\u2010-\u2027\u2190-\u22ff]*$/.test(line.text) || el.querySelector(INLINE)) return null;
+      if ((kind ??= kindOf(el)) !== kindOf(el)) return null;
       const r = el.getBoundingClientRect();
       if (r.top < box.top || r.bottom > box.bottom) return null;
       return { from: line.from, text: line.text, id: ids.get(el) };
@@ -359,7 +378,11 @@
       const ops = [];
       for (const el of scrolled) {
         const id = ids.get(el);
-        if (id) ops.push({ op: 'scroll', id, s: [el.scrollTop, el.scrollLeft] });
+        const s = [el.scrollTop, el.scrollLeft], p = placed.get(el);
+        // Still where a viewer put it: that viewer is there already. Anywhere else, Obsidian moved it.
+        const by = p && Math.abs(p.top - s[0]) < 1 && Math.abs(p.left - s[1]) < 1 ? p.viewer : undefined;
+        if (!by) placed.delete(el);
+        if (id) ops.push({ op: 'scroll', id, s, by });
       }
       scrolled.clear();
       if (ops.length) emit({ type: 'ops', ops });
@@ -383,9 +406,10 @@
 
   // Scrolling over the network lags by a round trip, so the viewer scrolls its copy at once and the
   // real page follows; CodeMirror then renders the lines that came into view.
-  const scrollTo = (id, top, left) => {
+  const placed = new WeakMap();  // element -> where a viewer last scrolled it, and which viewer
+  const scrollTo = (id, top, left, viewer) => {
     const el = byId.get(id);
-    if (el) { el.scrollTop = top; el.scrollLeft = left; }
+    if (el) { el.scrollTop = top; el.scrollLeft = left; placed.set(el, { top, left, viewer }); }
   };
 
   // Chromium's scrollbars take 12px from the text; Firefox's and macOS's overlay it, so lines would

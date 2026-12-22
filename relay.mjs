@@ -245,7 +245,7 @@ function dispatch(events, viewer) {
       target.send('Runtime.evaluate', { expression: 'window.__mirror && window.__mirror.snapshot()' }).catch(() => {});
     } else if (kind === 'scroll') {
       const { id, top, left } = params;
-      target.send('Runtime.evaluate', { expression: `window.__mirror?.scrollTo(${+id}, ${+top}, ${+left})` }).catch(() => {});
+      target.send('Runtime.evaluate', { expression: `window.__mirror?.scrollTo(${+id}, ${+top}, ${+left}, ${JSON.stringify(viewer)})` }).catch(() => {});
     }
   }
 }

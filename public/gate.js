@@ -49,6 +49,13 @@ export function motion(key, { row, col, want }, rows) {
   return null;
 }
 
+// Where a word motion from `at` lands in the measured stretch of a line (`reach`), or null if it gets
+// to either end, past which the word may go on.
+export function within(reach, at, key) {
+  const p = reach && /^[wbe]$/i.test(key) ? word(key, 0, at, [{ text: reach.chars }]) : null;
+  return p && p.col > reach.lo && p.col < reach.hi ? p.col : null;
+}
+
 // Vim's word motions, over the measured lines joined by newlines; null where they would go past them.
 function word(key, row, col, rows) {
   const starts = [];

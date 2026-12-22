@@ -1,7 +1,8 @@
 // The vim motions the viewer guesses (`motion` in public/gate.js) against Obsidian's own vim, on a
 // scratch copy of the vault (it writes a note): every motion from every column of some plain lines,
-// with and without vim's remembered column, and each guess must land where vim does. A motion the
-// rules do not guess is fine; a guess that lands elsewhere is a failure.
+// with and without vim's remembered column, and each guess must land where vim does. So must a word
+// motion guessed from only part of the line (`within`), here all but its ends. A motion the rules do
+// not guess is fine; a guess that lands elsewhere is a failure.
 // Usage: REAL_PORT=9335 node test/motion.mjs
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,7 +20,7 @@ const run = expression => new Promise(resolve => {
 
 const result = await run(`(async () => {
   ${rules}
-  const lines = ['foo bar.baz  qux', 'short', '', '  indented line here', '   ', 'x', '', '', 'a_b-c d  (e)f', 'end of it all'];
+  const lines = ['foo bar.baz  qux', 'short', '', '  indented line here', '   ', 'x', '', '', 'a_b-c d  (e)f', '- item – “two” → b', '\\tcode(x)', 'end of it all'];
   const file = '01 Fleeting Notes/motion-test.md';
   const old = app.vault.getAbstractFileByPath(file);
   if (old) await app.vault.delete(old);
@@ -45,6 +46,9 @@ const result = await run(`(async () => {
       Vim.handleKey(cm, key === 'Enter' ? '<CR>' : key);
       const to = at();
       cases++;
+      const part = lines[from.row].slice(1, -1), c = from.col - 1;
+      const inPart = c >= 0 && c < part.length ? within({ lo: 0, hi: part.length - 1, chars: part }, c, key) : null;
+      if (inPart !== null && (to.row !== from.row || to.col !== inPart + 1)) wrong.push(\`\${first}\${key} from \${from.row}:\${from.col} in part of the line: guessed \${inPart + 1}, vim went to \${to.row}:\${to.col}\`);
       if (!guess) continue;
       guessed++;
       if (guess.row !== to.row || guess.col !== to.col) wrong.push(\`\${first}\${key} from \${from.row}:\${from.col}: guessed \${guess.row}:\${guess.col}, vim went to \${to.row}:\${to.col}\`);
