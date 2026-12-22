@@ -125,6 +125,19 @@ await key('x');
 await settled('Enter');
 await key('Escape'); await sleep(300);
 
+// 7. A text box (the quick switcher's): letters and backspace at once, with a caret after them.
+const BOX = `querySelector('.prompt-input')`;
+await real.ev(`void app.commands.executeCommandById('switcher:open')`); await sleep(600);
+const inBox = () => viewer.ev(`${F}.${BOX}?.value`);
+const boxed = [];
+for (const [k, want] of [['p', 'p'], ['l', 'pl'], ['q', 'plq'], ['Backspace', 'pl'], ['a', 'pla']]) boxed.push(await timed(k, async () => (await inBox()) === want));
+check(median(boxed) < 15, `text box: key -> visible median ${median(boxed).toFixed(1)} ms`);
+await sleep(600);
+const [here, there] = [await inBox(), await real.ev(`document.${BOX}?.value`)];
+check(here === 'pla' && there === here, `text box: mirror matches the real app (${JSON.stringify(there)})`);
+check(await viewer.ev(`((c, b) => !!c && c.left > b.left && c.right < b.right && c.top >= b.top && c.bottom <= b.bottom)(${F}.querySelector('.mirror-caret')?.getBoundingClientRect(), ${F}.${BOX}.getBoundingClientRect())`), 'text box: the caret is drawn in it');
+await key('Escape'); await sleep(300);
+
 await real.ev(`(f => f && app.vault.delete(f))(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}))`);
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exit(failed ? 1 : 0);

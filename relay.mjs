@@ -25,6 +25,7 @@ let page = null;
 // Obsidian's other windows (Settings opens in one), by target id; viewers show them as tabs.
 const popouts = new Map();
 let viewport = { width: 1280, height: 800 };
+const run = Date.now();  // tells a viewer that reconnects that this is another relay
 
 const broadcast = data => { for (const viewer of clients) viewer.write(`data: ${data}\n\n`); };
 
@@ -318,7 +319,7 @@ const server = http.createServer(async (req, res) => {
       // Each message goes out whole at once, not when the compressor's buffer fills.
       const viewer = { write: data => { if (z) { z.write(data); z.flush(); } else res.write(data); } };
       clients.add(viewer);
-      viewer.write(`data: ${JSON.stringify({ type: 'viewport', ...viewport })}\n\n`);
+      viewer.write(`data: ${JSON.stringify({ type: 'viewport', ...viewport, run })}\n\n`);
       viewer.write(`data: ${windowsSent || windows()}\n\n`);
       req.on('close', () => { clients.delete(viewer); z?.destroy(); });
       // A new viewer needs the whole page; everyone gets a fresh snapshot, which is harmless.

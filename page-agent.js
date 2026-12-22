@@ -105,7 +105,15 @@
     while (c?.nodeType === 1 && c.isContentEditable) c = c.lastChild;
     return c?.nodeType === 3 ? [c, c.length] : [n, off];
   }
+  // The text box being typed in, if any, and its caret (null while text in it is selected).
+  function box() {
+    const el = document.activeElement, id = ids.get(el);
+    if (!id || el.tagName !== 'INPUT' || !/^(text|search|url|tel)$/.test(el.type)) return null;
+    return { el, at: el.selectionStart === el.selectionEnd ? { id, v: el.selectionStart } : null };
+  }
   function caret() {
+    const text = box();
+    if (text) return text.at && { at: text.at, color: getComputedStyle(text.el).caretColor };
     const sel = document.getSelection(), el = document.activeElement;
     if (!sel.rangeCount || !el?.isContentEditable) return null;
     const range = sel.getRangeAt(0);
@@ -150,6 +158,8 @@
   let insertPopups = null;
 
   function vimGate() {
+    const text = box();
+    if (text) return { mode: text.at ? 'insert' : 'other', at: text.at };
     const el = document.activeElement, sel = document.getSelection();
     if (!el?.isContentEditable || !sel.rangeCount) return { mode: 'unknown' };
     const at = sel.isCollapsed ? where(sel.focusNode, sel.focusOffset) : null;
@@ -369,7 +379,8 @@
     const id = ids.get(e.target);
     if (id && FORM.has(e.target.tagName)) {
       vals.set(e.target, e.target.value);
-      emit({ type: 'ops', ops: [{ op: 'val', id, v: e.target.value }] });
+      held.push({ op: 'val', id, v: e.target.value });
+      release();
     }
   }, true);
   // A value set from code (PDF++'s zoom and page boxes) fires no event and no mutation.

@@ -72,19 +72,52 @@ const appliedScrolls = new WeakMap();
 const posKey = (top, left) => `${top},${left}`;
 const near = (a, b) => Math.abs(a[0] - b[0]) < 1 && Math.abs(a[1] - b[1]) < 1;
 
+// The element last scrolled here by hand. Obsidian is told where it will be a round trip from now, at most
+// one view ahead (it draws about that much around the view), so new lines arrive in time; once it stops,
+// or before any other input, where it really is.
+let hand = null;  // { n, id, top, at, early: Obsidian was told a place ahead of it }
+function ahead(n, id) {
+  const now = performance.now(), dt = hand?.n === n ? now - hand.at : Infinity;
+  const lead = dt < 100 ? (n.scrollTop - hand.top) / Math.max(dt, 8) * ((srtt ?? 0) + 16) : 0;
+  const me = hand = { n, id, top: n.scrollTop, at: now, early: true }, view = n.clientHeight;
+  setTimeout(() => { if (hand === me) settle(); }, 80);
+  return Math.max(0, Math.min(n.scrollTop + Math.max(-view, Math.min(lead, view)), n.scrollHeight - view));
+}
+function settle() {
+  if (!hand?.early) return;
+  hand.early = false;
+  if (nodes.get(hand.id) === hand.n) post({ kind: 'scroll', id: hand.id, top: hand.n.scrollTop, left: hand.n.scrollLeft });
+}
+
+// CodeMirror guesses the height of lines not drawn yet, and once they are drawn shifts its scroll by what
+// it had wrong, to keep the text in view in place. That fits only where Obsidian is; this copy, scrolled on
+// since, keeps the text in its own view in place: `hold` before a message is applied, `keep` after.
+let held = null;
+function hold() {
+  if (!hand?.n.isConnected || performance.now() - hand.at > 200 + (srtt ?? 0)) return null;
+  const n = hand.n, b = n.getBoundingClientRect(), e = doc.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+  if (!e || !n.contains(e) || e.closest('.cm-gap') || e.offsetHeight > n.clientHeight) return null;
+  return { n, e, y: e.getBoundingClientRect().top };
+}
+function keep() {
+  const d = held?.e.isConnected ? held.e.getBoundingClientRect().top - held.y : 0;
+  if (d) { held.n.scrollTop += d; hand.top = held.n.scrollTop; }
+  held = null;
+}
+
 // Scroll positions only stick once the element is laid out.
 function applyScrolls() {
   const pending = scrolls;
   scrolls = [];
   requestAnimationFrame(() => {
     for (const [n, [top, left], from] of pending) {
-      // Obsidian moved it from where this viewer had it (its guess at the height of lines not drawn yet
-      // was off), and the viewer has scrolled on since: shift by as much. Obsidian hears of the result.
-      if (from && !near([n.scrollTop, n.scrollLeft], from)) {
+      if (from) {
         n.scrollTop += top - from[0];
         n.scrollLeft += left - from[1];
+        if (hand?.n === n) hand.top = n.scrollTop;
         continue;
       }
+      if (hand?.n === n) hand = null;
       n.scrollTop = top;
       n.scrollLeft = left;
       appliedScrolls.set(n, posKey(n.scrollTop, n.scrollLeft));
@@ -125,8 +158,12 @@ const apply = {
   // This viewer's own scroll comes back only as an echo: applying it mid-scroll would jump back to
   // where the scroll was.
   scroll: ({ id, s, by, from }) => {
-    const n = nodes.get(id), mine = by === viewer;
-    if (n && !(mine && near(s, from))) scrolls.push([n, s, mine && from]);
+    const n = nodes.get(id);
+    if (!n || (by === viewer && near(s, from))) return;
+    // Moved by Obsidian from where this copy still is, or by another viewer: this copy goes there too.
+    if (by !== viewer || near([n.scrollTop, n.scrollLeft], from)) { held = null; scrolls.push([n, s]); }
+    // Scrolled on since: shifted by as much, unless the text in view is held in place.
+    else if (!held) scrolls.push([n, s, from]);
   },
   sheets: ({ sheets }) => setSheets(sheets),
   caret: ({ c }) => setCaret(serverCaret = c),
@@ -151,8 +188,14 @@ events.onmessage = e => {
 const showTitle = () => { if (doc.title && document.title !== doc.title) document.title = doc.title; };
 // The note under a hidden frame says what it waits for once the wait is long.
 setTimeout(() => { if (!initial.styled) document.getElementById('loading').textContent = 'Still waiting for Obsidian. It may be starting, or downloading on its first run.'; }, 10000);
+let run = null;
 function onMessage(msg) {
-  if (msg.type === 'viewport') return fit(msg);
+  if (msg.type === 'viewport') {
+    // The relay was restarted: it may serve another client by now, and does not know this window's size.
+    if (run && msg.run && msg.run !== run) return location.reload();
+    run ??= msg.run;
+    return fit(msg);
+  }
   if (msg.type === 'windows') return showWindows(msg.list);
   if (msg.type === 'pixels') return paint(msg);
   if (msg.type === 'snapshot') {
@@ -165,7 +208,9 @@ function onMessage(msg) {
     // the wrong element.
     if (!cur.inert) return;
     unguess();
+    held = hold();
     for (const op of msg.ops) apply[op.op]?.(op);
+    keep();
     if (msg.acks?.[viewer]) answer(msg.acks[viewer], msg.gate);
     else if (msg.gate) state = msg.gate;
     guess();
@@ -362,6 +407,7 @@ function post(ev) {
     tick ??= requestAnimationFrame(() => { tick = null; takeLatest(); flush(); });
     return;
   }
+  settle();
   takeLatest();
   outbox.push(ev);
   flush();
@@ -398,7 +444,7 @@ function wire(win) {
     const id = idOf.get(n), pos = posKey(n.scrollTop, n.scrollLeft);
     if (!id || appliedScrolls.get(n) === pos) return;
     appliedScrolls.delete(n);  // scrolled away by hand: coming back to that place is news to Obsidian
-    post({ kind: 'scroll', id, top: n.scrollTop, left: n.scrollLeft });
+    post({ kind: 'scroll', id, top: ahead(n, id), left: n.scrollLeft });
   }, true);
   // Links, menus, drags and form controls in the copy would act locally; the real app handles them.
   for (const t of ['click', 'auxclick', 'dblclick', 'contextmenu', 'dragstart', 'drop', 'submit', 'beforeinput']) win.addEventListener(t, stop, true);
@@ -522,9 +568,9 @@ function answer(seq, s) {
     if (!p || state.lines.rows[p.row].from + p.col !== s.lines.head) revoked = true;
   }
   const typed = guesses.filter(g => g.seq <= seq && g.v === 'show');
-  if (typed.length && typed.every(g => g.key !== 'BS' && g.key !== 'Enter') && s.at && 'off' in s.at) {
+  if (typed.length && typed.every(g => g.key !== 'BS' && g.key !== 'Enter') && s.at && !('i' in s.at)) {
     const node = nodes.get(s.at.id), text = typed.map(g => g.key).join('');
-    if (!node?.data?.slice(0, s.at.off).endsWith(text)) revoked = true;
+    if (!(node?.data ?? node?.value)?.slice(0, s.at.off ?? s.at.v).endsWith(text)) revoked = true;
   }
   if (revoked) { guesses = []; blind = sent; }
   guesses = guesses.filter(g => g.seq > seq);
@@ -561,10 +607,18 @@ const place = at => {
   const n = nodes.get(at.id);
   if (!n) return null;
   if ('i' in at) return { el: n, i: at.i };
+  if ('v' in at) return { box: n, off: at.v };
   return n.nodeType === 3 && at.off <= n.data.length ? { node: n, off: at.off } : null;
 };
 
-function type({ node, off, el, i }, key) {
+function type({ node, off, el, i, box }, key) {
+  if (box) {
+    const before = box.value, cut = key === 'BS' ? 1 : 0;
+    if (cut > off) return null;
+    box.value = before.slice(0, off - cut) + (cut ? '' : key) + before.slice(off);
+    undo.push(() => { box.value = before; });
+    return { box, off: cut ? off - 1 : off + 1 };
+  }
   if (key === 'Enter') return split(node, off, el);
   if (el) {  // an empty line
     if (key === 'BS') return null;
@@ -677,11 +731,11 @@ function placeCaret() {
   if (c?.sel) { drawCaret(null); used = drawSelection(c); }
   for (const e of selEls.slice(used)) e.style.display = 'none';
   if (c?.sel) return;
-  const p = c?.node || c?.el ? c : c?.at && place(c.at);
-  const b = p && (p.node ?? p.el).isConnected && locate(p);
+  const drawn = c?.node || c?.el || c?.box, p = drawn ? c : c?.at && place(c.at);
+  const b = p && (p.node ?? p.el ?? p.box).isConnected && locate(p);
   drawCaret(b ? { ...b, color: c.color } : c?.x !== undefined ? c : null);
   // Once Obsidian has caught up, how far its caret is from where the last guess drew one.
-  if (c?.node || c?.el) lastGuessed = b;
+  if (drawn) lastGuessed = b;
   else if (b && lastGuessed && !guesses.length && tally.caretOff.length < 20) {
     tally.caretOff.push([b.x - lastGuessed.x, b.y - lastGuessed.y].map(Math.round).join(','));
     lastGuessed = null;
@@ -690,6 +744,12 @@ function placeCaret() {
 
 // Where a caret at text position `p` is drawn in this copy.
 function locate(p) {
+  if (p.box) {  // a text box says nothing of where its letters are: measured, in this frame's fonts
+    const s = win.getComputedStyle(p.box), e = p.box.getBoundingClientRect(), g = doc.createElement('canvas').getContext('2d');
+    g.font = s.font;
+    const h = parseFloat(s.fontSize) * 1.2, x = e.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft) - p.box.scrollLeft;
+    return { x: Math.min(x + g.measureText(p.box.value.slice(0, p.off)).width, e.right), y: e.top + (e.height - h) / 2, h };
+  }
   const r = doc.createRange();
   if (p.node) {
     if (!p.node.data.length) return null;
