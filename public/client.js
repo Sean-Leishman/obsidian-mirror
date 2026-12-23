@@ -168,6 +168,12 @@ const apply = {
     try { v === null ? n.removeAttribute(name) : n.setAttribute(name, v); } catch {}
     if (name === 'style') { showPicture(n); if (rowHeights.has(n)) n.style.height = rowHeights.get(n); }
   },
+  // Vim's block cursor and the letter it is on (see blockOf in the agent).
+  block: op => {
+    const el = nodes.get(cur.block?.cur);
+    if (el) el.style.translate = '';
+    cur.block = op.block;
+  },
   rows: ({ rows }) => {
     for (const [id, h] of rows) {
       const n = nodes.get(id);
@@ -238,13 +244,14 @@ function onMessage(msg) {
     if (msg.acks?.[viewer]) answer(msg.acks[viewer], msg.gate);
     else if (msg.gate) state = msg.gate;
     guess();
-    if (state?.block) setCaret(caretWant);  // tied to its letter once the page is laid out
+    if (cur.block) setCaret(caretWant);  // tied to its letter once the page is laid out
     if (keyAt !== null) showLatency(performance.now() - keyAt);
   }
   applyScrolls();
 }
 function load(msg) {
   nodes = cur.nodes = new Map();
+  cur.block = null;
   doc.replaceChild(build(msg.root), doc.documentElement);
   cur.inert ??= sheetsFrom([INERT]);
   if (!cur.fonts.length) cur.fonts = sheetsFrom([fontsCss]);
@@ -764,7 +771,7 @@ function split(node, off, el) {
 // Vim's block cursor is drawn at Obsidian's coordinates. Where this browser wraps the line elsewhere its
 // letter is not there: shifted onto it, as far from the letter's box as it is in Obsidian.
 function tieBlock() {
-  const b = state?.block, el = b && nodes.get(b.cur), n = b && nodes.get(b.at.id);
+  const b = cur.block, el = b && nodes.get(b.cur), n = b && nodes.get(b.at.id);
   if (!el?.isConnected || !n?.isConnected) return;
   let t = n;
   if (n.nodeType === 3) {

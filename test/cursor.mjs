@@ -66,12 +66,16 @@ async function check(what) {
   fail(`${what}: ${wrong.join('; ')}`);
 }
 
-// 1. On every line: the block cursor, the text caret at its end, and the caret after a typed letter.
+// 1. On every line: the block cursor, also with a word selected, the text caret at its end, and the caret after a
+// typed letter.
 await key('Escape');
 const onLine = () => real.ev(`(v => v.state.doc.lineAt(v.state.selection.main.head).number)(app.workspace.activeEditor.editor.cm)`);
 for (let n = 1; n < LINES.length; n = await onLine()) {
   const name = JSON.stringify(LINES[n - 1].slice(0, 24));
   await check(`normal mode on ${name}`);
+  for (const k of 'viw') await key(k);
+  await check(`a word selected on ${name}`);
+  await key('Escape');
   await key('A'); await check(`insert mode at the end of ${name}`);
   await key('z'); await check(`after a letter typed at the end of ${name}`);
   for (const k of ['Escape', 'u', '0', 'j']) await key(k);

@@ -84,7 +84,8 @@
     adoptedSig = adoptedSignature();
     emit({ type: 'snapshot', root: ser(document.documentElement), sheets: adoptedCss() });
     rowSent = new WeakMap();
-    emit({ type: 'ops', ops: rowOps() });
+    blockSent = '';
+    emit({ type: 'ops', ops: [...rowOps(), ...blockOps()] });
     caretSent = gateSent = '';
     held = [];
     caretSoon();
@@ -185,14 +186,25 @@
     // indent to carry on.
     const line = view.state.doc.lineAt(view.state.selection.main.head);
     const enter = mode === 'insert' && !/^\s/.test(line.text) && !!plainLine(view, line);
-    return { mode, pending, popup, mapped, reach, lines, enter, at, block: mode === 'normal' ? blockOf(view) : null };
+    return { mode, pending, popup, mapped, reach, lines, enter, at };
   }
 
   // Vim's block cursor, as the letter it is on and how far from that letter's box it is drawn: a line
-  // may wrap elsewhere in the copy.
+  // may wrap elsewhere in the copy. Sent along with the changes that move it, which come some milliseconds after
+  // the selection's: tied to the letter it was on before, it would show one letter on top of another.
+  let blockSent = '';
+  function blockOps() {
+    const block = blockOf(window.app?.workspace.activeEditor?.editor?.cm), sig = JSON.stringify(block);
+    if (sig === blockSent) return [];
+    blockSent = sig;
+    return [{ op: 'block', block }];
+  }
   function blockOf(view) {
-    const el = view.dom.querySelector('.cm-fat-cursor.cm-cursor-primary'), cur = ids.get(el);
-    const { node, offset } = view.domAtPos(view.state.selection.main.head), at = cur && where(node, offset);
+    const el = view?.dom.querySelector('.cm-fat-cursor.cm-cursor-primary'), cur = ids.get(el);
+    if (!cur) return null;
+    // Of a selection that runs forwards vim draws it on the last letter, not after it.
+    const { anchor, head } = view.state.selection.main, last = anchor < head && view.state.sliceDoc(head, head + 1) !== '\n';
+    const { node, offset } = view.domAtPos(last ? head - 1 : head), at = where(node, offset);
     if (!at) return null;
     const c = el.getBoundingClientRect(), t = letterBox(byId.get(at.id), at.off);
     return { cur, at, dx: c.left - t.left, dy: c.top - t.top };
@@ -325,7 +337,7 @@
   }
   function flush() {
     flushing = false;
-    const ops = [...held, ...collect(observer.takeRecords()), ...rowOps()];
+    const ops = [...held, ...collect(observer.takeRecords()), ...rowOps(), ...blockOps()];
     held = [];
     const acks = {};
     for (const [viewer, x] of inputs) {
@@ -403,7 +415,7 @@
     releasing = null;
     if (busy()) return;  // the ack takes them along
     if (performance.now() < scrollingUntil) scrolled.add(scrolling);
-    const ops = [...held, ...rowOps(), ...scrollOps()];
+    const ops = [...held, ...rowOps(), ...blockOps(), ...scrollOps()];
     held = [];
     if (ops.length) emit({ type: 'ops', ops });
   }
