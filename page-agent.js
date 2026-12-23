@@ -83,6 +83,8 @@
     byId = new Map();
     adoptedSig = adoptedSignature();
     emit({ type: 'snapshot', root: ser(document.documentElement), sheets: adoptedCss() });
+    rowSent = new WeakMap();
+    emit({ type: 'ops', ops: rowOps() });
     caretSent = gateSent = '';
     held = [];
     caretSoon();
@@ -183,7 +185,25 @@
     // indent to carry on.
     const line = view.state.doc.lineAt(view.state.selection.main.head);
     const enter = mode === 'insert' && !/^\s/.test(line.text) && !!plainLine(view, line);
-    return { mode, pending, popup, mapped, reach, lines, enter, at };
+    return { mode, pending, popup, mapped, reach, lines, enter, at, block: mode === 'normal' ? blockOf(view) : null };
+  }
+
+  // Vim's block cursor, as the letter it is on and how far from that letter's box it is drawn: a line
+  // may wrap elsewhere in the copy.
+  function blockOf(view) {
+    const el = view.dom.querySelector('.cm-fat-cursor.cm-cursor-primary'), cur = ids.get(el);
+    const { node, offset } = view.domAtPos(view.state.selection.main.head), at = cur && where(node, offset);
+    if (!at) return null;
+    const c = el.getBoundingClientRect(), t = letterBox(byId.get(at.id), at.off);
+    return { cur, at, dx: c.left - t.left, dy: c.top - t.top };
+  }
+  // The same in the client: the letter after `off`, else the one before; an empty line's own box.
+  function letterBox(n, off) {
+    if (n.nodeType !== 3) return n.getBoundingClientRect();
+    const r = document.createRange(), from = Math.min(off, n.length - 1);
+    r.setStart(n, from);
+    r.setEnd(n, from + 1);
+    return r.getBoundingClientRect();
   }
 
   // Where typed text goes: a text node and offset, or an empty line and a child index in it.
@@ -305,7 +325,7 @@
   }
   function flush() {
     flushing = false;
-    const ops = [...held, ...collect(observer.takeRecords())];
+    const ops = [...held, ...collect(observer.takeRecords()), ...rowOps()];
     held = [];
     const acks = {};
     for (const [viewer, x] of inputs) {
@@ -354,6 +374,20 @@
     if (dropped.length) ops.push({ op: 'drop', ids: dropped });
     return ops;
   }
+  // Browsers do not all give a line the height it has here (dividers, table columns, scripts drawn in
+  // another font), and below such a line everything placed by this page's coordinates would be off: vim's
+  // cursor, clicks. So the copy gives each line of a note the height it has here.
+  let rowSent = new WeakMap();
+  function rowOps() {
+    const rows = [];
+    for (const el of document.querySelectorAll('.cm-content > :not(.cm-gap)')) {
+      const id = ids.get(el), h = el.getBoundingClientRect().height;
+      if (!id || !h || rowSent.get(el) === h) continue;
+      rowSent.set(el, h);
+      rows.push([id, h]);
+    }
+    return rows.length ? [{ op: 'rows', rows }] : [];
+  }
   const observer = new MutationObserver(recs => {
     held.push(...collect(recs));
     // While a viewer scrolls, CodeMirror draws new lines and then shifts the scroll by what it had
@@ -369,7 +403,7 @@
     releasing = null;
     if (busy()) return;  // the ack takes them along
     if (performance.now() < scrollingUntil) scrolled.add(scrolling);
-    const ops = [...held, ...scrollOps()];
+    const ops = [...held, ...rowOps(), ...scrollOps()];
     held = [];
     if (ops.length) emit({ type: 'ops', ops });
   }

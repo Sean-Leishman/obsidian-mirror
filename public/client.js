@@ -147,6 +147,7 @@ function drawCaret(c) {
   caretEl.style.cssText = `left:${c.x}px;top:${c.y}px;height:${c.h}px;background:${c.color};animation-name:mirror-blink${blink ? '' : '2'}`;
 }
 
+const rowHeights = new WeakMap();  // a note's line -> its height in Obsidian (see rowOps in the agent)
 const apply = {
   // Children that stay are left in place: one taken out and put back loses every scroll position inside
   // it, and a tooltip is a new child of <body>, next to all the panes.
@@ -165,7 +166,15 @@ const apply = {
     const n = nodes.get(id);
     if (!n) return;
     try { v === null ? n.removeAttribute(name) : n.setAttribute(name, v); } catch {}
-    if (name === 'style') showPicture(n);
+    if (name === 'style') { showPicture(n); if (rowHeights.has(n)) n.style.height = rowHeights.get(n); }
+  },
+  rows: ({ rows }) => {
+    for (const [id, h] of rows) {
+      const n = nodes.get(id);
+      if (!n) continue;
+      rowHeights.set(n, `${h}px`);
+      n.style.height = `${h}px`;
+    }
   },
   text: ({ id, t }) => { const n = nodes.get(id); if (n) n.data = t; },
   css: ({ id, css }) => { const n = nodes.get(id); if (n) n.textContent = css; },
@@ -229,6 +238,7 @@ function onMessage(msg) {
     if (msg.acks?.[viewer]) answer(msg.acks[viewer], msg.gate);
     else if (msg.gate) state = msg.gate;
     guess();
+    if (state?.block) setCaret(caretWant);  // tied to its letter once the page is laid out
     if (keyAt !== null) showLatency(performance.now() - keyAt);
   }
   applyScrolls();
@@ -620,6 +630,7 @@ function answer(seq, s) {
 // with every guess behind it, and those keys wait for their ack like any other.
 function guess() {
   if (!guesses.length) return;
+  if (guesses[0].v !== 'show') tieBlock();
   let at = state.at && place(state.at), col = state.reach?.at, pos = moved(state, []), kept = 0;
   for (const g of guesses) {
     let ok;
@@ -655,6 +666,9 @@ function type({ node, off, el, i, box }, key) {
     undo.push(() => { box.value = before; });
     return { box, off: cut ? off - 1 : off + 1 };
   }
+  // The line may wrap or unwrap by this: free to take its own height until Obsidian says.
+  const row = (el ?? node.parentElement).closest('.cm-content > *'), h = row?.style.height;
+  if (h) { row.style.height = ''; undo.push(() => { row.style.height = h; }); }
   if (key === 'Enter') return split(node, off, el);
   if (el) {  // an empty line
     if (key === 'BS') return null;
@@ -741,6 +755,24 @@ function split(node, off, el) {
   return { el: next, i: 0 };
 }
 
+// Vim's block cursor is drawn at Obsidian's coordinates. Where this browser wraps the line elsewhere its
+// letter is not there: shifted onto it, as far from the letter's box as it is in Obsidian.
+function tieBlock() {
+  const b = state?.block, el = b && nodes.get(b.cur), n = b && nodes.get(b.at.id);
+  if (!el?.isConnected || !n?.isConnected) return;
+  let t = n;
+  if (n.nodeType === 3) {
+    if (!n.length) return;
+    const from = Math.min(b.at.off, n.length - 1);
+    t = doc.createRange();
+    t.setStart(n, from);
+    t.setEnd(n, from + 1);
+  }
+  el.style.translate = '';
+  const c = el.getBoundingClientRect(), l = t.getBoundingClientRect();
+  el.style.translate = `${l.left + b.dx - c.left}px ${l.top + b.dy - c.top}px`;
+}
+
 // Vim's block cursor onto character `col` of the reach the agent measured.
 function moveCursor(col) {
   const r = state.reach, el = r && nodes.get(r.cur), t = el?.firstChild;
@@ -762,6 +794,7 @@ function setCaret(c) {
 }
 function placeCaret() {
   caretFrame = false;
+  if (!guesses.length) tieBlock();
   const c = caretWant;
   let used = 0;
   if (c?.sel) { drawCaret(null); used = drawSelection(c); }
@@ -800,6 +833,9 @@ function locate(p) {
   // After a widget (a link's icon) it has none: it is where the widget ends.
   const w = p.el.childNodes[p.i - 1]?.getClientRects?.()[0];
   if (w) return { x: w.right, y: w.top, h: w.height };
+  // On an empty line it is where the line break is.
+  const br = p.el.childNodes[p.i]?.getClientRects?.()[0];
+  if (br?.height) return { x: br.left, y: br.top, h: br.height };
   // An empty line has no box for the caret; use the line's.
   const e = p.el.getBoundingClientRect();
   return { x: e.left + parseFloat(win.getComputedStyle(p.el).paddingLeft), y: e.top, h: e.height };

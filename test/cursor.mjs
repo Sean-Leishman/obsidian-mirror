@@ -104,6 +104,25 @@ for (const url of ['about:blank', `${RELAY}/?token=${process.env.MIRROR_TOKEN}`]
 await sleep(5000);
 await at100('before the page was opened, Obsidian');
 
+// 5. In a browser that lays text out otherwise (Firefox: a divider 2 px tall, not 24; other widths), the block
+// stays on its letter, here the last of each line, and Obsidian's coordinates on the right lines.
+await viewer.ev(`void (${DOC}.head.appendChild(Object.assign(${DOC}.createElement('style'), { textContent: '.cm-line { word-spacing: 2px } .cm-content > .hr { height: 2px }' })))`);
+await key('Escape'); for (const k of 'gg') await key(k);
+const onLetter = `(d => {
+  const ed = d.querySelector('.workspace-leaf.mod-active .cm-editor'), line = ed.querySelector('.cm-line.cm-active'), texts = line && d.createTreeWalker(line, 4);
+  let t, r = d.createRange(); while (texts?.nextNode()) t = texts.currentNode;
+  if (!t?.length) return null;
+  r.setStart(t, t.length - 1); r.setEnd(t, t.length);
+  const a = ed.querySelector('.cm-fat-cursor.cm-cursor-primary').getBoundingClientRect(), b = r.getBoundingClientRect();
+  return { x: a.left - b.left, y: a.top - b.top, line: line.getBoundingClientRect().top - ed.querySelector('.cm-content').getBoundingClientRect().top };
+})`;
+for (let n = 1; n < LINES.length; n++) {
+  await key('$'); await sleep(200);
+  const [r, c] = [await real.ev(`${onLetter}(document)`), await viewer.ev(`${onLetter}(${DOC})`)];
+  if (r) { places++; if (!c || Object.keys(r).some(k => Math.abs(r[k] - c[k]) > 2)) fail(`other layout, line ${JSON.stringify(LINES[(await onLine()) - 1]?.slice(0, 24))}: ${JSON.stringify(c)}, Obsidian has ${JSON.stringify(r)}`); }
+  await key('j');
+}
+
 await real.ev(`(f => f && app.vault.delete(f))(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}))`);
 console.log(failed ? `${failed} of ${places} places wrong` : `all ${places} places right`);
 process.exit(failed ? 1 : 0);
