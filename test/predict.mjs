@@ -38,9 +38,9 @@ await sleep(5000);
 
 const F = `document.getElementById('view').contentDocument`;
 const ED = `.workspace-leaf.mod-active .cm-content`;
-const mirrorText = () => viewer.ev(`${F}.querySelector('${ED}')?.innerText ?? ''`);
+const TEXT = `(${F}.querySelector('${ED}')?.innerText ?? '')`, LEFT = `(${F}.querySelector('.workspace-leaf.mod-active .cm-fat-cursor')?.style.left ?? '')`;
+const mirrorText = () => viewer.ev(TEXT);
 const realText = () => real.ev(`document.querySelector('${ED}')?.innerText ?? ''`);
-const cursorLeft = () => viewer.ev(`${F}.querySelector('.workspace-leaf.mod-active .cm-fat-cursor')?.style.left ?? ''`);
 // Key codes for letters, space and the named keys only: a punctuation mark's character code is
 // some other key's (`(` is 40, the Down arrow).
 const vk = k => ({ Escape: 27, Backspace: 8, Enter: 13, ' ': 32 })[k] ?? (/^[a-z]$/i.test(k) ? k.toUpperCase().charCodeAt(0) : 0);
@@ -49,12 +49,19 @@ const key = async k => {
   await viewer.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key: k, text, windowsVirtualKeyCode: vk(k) });
   await viewer.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, windowsVirtualKeyCode: vk(k) });
 };
-// Milliseconds from sending `k` until `seen` holds in the viewer.
+// Milliseconds from the key's event until `seen` holds in the viewer, by the page's own clock: a round trip to
+// the browser for each look costs more than what is measured (some 20 ms with Firefox).
 const timed = async (k, seen) => {
-  const t0 = performance.now();
+  await viewer.ev(`void (() => {
+    window.took = null;
+    const on = e => {
+      const look = () => { const ms = performance.now() - e.timeStamp; if (${seen}) window.took ??= ms; else if (ms < 2000) setTimeout(look, 0); else window.took ??= 1e9; };
+      look();
+    };
+    for (const w of [window, document.getElementById('view').contentWindow]) w.addEventListener('keydown', on, { capture: true, once: true });
+  })()`);
   await key(k);
-  while (!(await seen())) if (performance.now() - t0 > 2000) return Infinity;
-  return performance.now() - t0;
+  for (;;) { const ms = await viewer.ev('window.took'); if (ms !== null) return ms; await sleep(5); }
 };
 const median = xs => [...xs].sort((a, b) => a - b)[xs.length >> 1];
 const settled = async what => { await sleep(600); const [m, r] = [await mirrorText(), await realText()]; check(m === r, `${what}: mirror matches the real app (${JSON.stringify(r.slice(0, 60))})`); };
@@ -68,7 +75,7 @@ let typed = 'one two three';
 const lat = [];
 for (const ch of ' four') {
   typed += ch;
-  lat.push(await timed(ch, async () => (await mirrorText()).startsWith(typed)));
+  lat.push(await timed(ch, `${TEXT}.startsWith(${JSON.stringify(typed)})`));
 }
 check(median(lat) < 15, `insert: key -> visible median ${median(lat).toFixed(1)} ms (round trip ~40 ms)`);
 await settled('insert');
@@ -86,8 +93,8 @@ await settled('backspace');
 // 4. Normal mode: h and l move vim's block cursor at once; x, j and dd never show as typed text.
 await key('Escape'); await sleep(600);
 for (const k of ['h', 'h', 'l']) {
-  const before = await cursorLeft();
-  const ms = await timed(k, async () => (await cursorLeft()) !== before);
+  const before = await viewer.ev(LEFT);
+  const ms = await timed(k, `${LEFT} !== ${JSON.stringify(before)}`);
   check(ms < 15, `normal: ${k} moves the block cursor in ${ms.toFixed(1)} ms`);
 }
 await settled('h and l');
@@ -108,7 +115,7 @@ const empty = [];
 let line = '';
 for (const ch of 'new') {
   line += ch;
-  empty.push(await timed(ch, async () => (await mirrorText()).includes(line)));
+  empty.push(await timed(ch, `${TEXT}.includes(${JSON.stringify(line)})`));
 }
 check(median(empty) < 15, `empty line: key -> visible median ${median(empty).toFixed(1)} ms`);
 await settled('empty line');
@@ -119,7 +126,7 @@ await key('Escape'); await sleep(300);
 await key('b'); await sleep(300);
 await key('i'); await sleep(400);
 const split = await mirrorText();
-const enter = await timed('Enter', async () => (await mirrorText()) !== split);
+const enter = await timed('Enter', `${TEXT} !== ${JSON.stringify(split)}`);
 check(enter < 15, `Enter: the split visible in ${enter.toFixed(1)} ms`);
 await key('x');
 await settled('Enter');
@@ -130,7 +137,7 @@ const BOX = `querySelector('.prompt-input')`;
 await real.ev(`void app.commands.executeCommandById('switcher:open')`); await sleep(600);
 const inBox = () => viewer.ev(`${F}.${BOX}?.value`);
 const boxed = [];
-for (const [k, want] of [['p', 'p'], ['l', 'pl'], ['q', 'plq'], ['Backspace', 'pl'], ['a', 'pla']]) boxed.push(await timed(k, async () => (await inBox()) === want));
+for (const [k, want] of [['p', 'p'], ['l', 'pl'], ['q', 'plq'], ['Backspace', 'pl'], ['a', 'pla']]) boxed.push(await timed(k, `${F}.${BOX}?.value === ${JSON.stringify(want)}`));
 check(median(boxed) < 15, `text box: key -> visible median ${median(boxed).toFixed(1)} ms`);
 await sleep(600);
 const [here, there] = [await inBox(), await real.ev(`document.${BOX}?.value`)];
