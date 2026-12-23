@@ -250,11 +250,6 @@ function load(msg) {
   if (!cur.fonts.length) cur.fonts = sheetsFrom([fontsCss]);
   setSheets(msg.sheets);
   loadFonts();
-  // Obsidian's phone layout is made for the phone's own width; without this a phone lays pages out at 980 px.
-  // The desktop layout does better at those.
-  if (doc.body.classList.contains('is-mobile') && !document.querySelector('meta[name=viewport]')) {
-    document.head.append(Object.assign(document.createElement('meta'), { name: 'viewport', content: 'width=device-width, initial-scale=1' }));
-  }
   cur.styled = true;
   reveal(cur);
 }

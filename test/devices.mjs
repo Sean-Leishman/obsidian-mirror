@@ -54,7 +54,8 @@ try {
   await until(() => state(0));
   console.log(`     first Obsidian usable after ${((Date.now() - t0) / 1000).toFixed(1)} s`);
   await phone.open();
-  await until(async () => (await state(1))?.phone);
+  // Before the phone has said its size: Obsidian picks phone or tablet as it loads.
+  check('a phone starts in the phone layout', await until(async () => (await state(1))?.phone), await state(1).catch(() => null));
   await laptop.size(1440, 800); await phone.size(390, 664); await sleep(500);
   const [l, p] = [await state(0), await state(1)];
   check('the laptop has its size and the desktop layout', l.size === '1440x800' && !l.phone && l.vim, l);

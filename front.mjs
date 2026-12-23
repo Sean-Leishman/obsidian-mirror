@@ -64,7 +64,7 @@ async function start(id, phone) {
     return p;
   };
   const obsidian = child(path.join(HERE, 'launch-obsidian.sh'), [process.env.VAULT], { CDP_PORT: cdp, OBSIDIAN_PROFILE: profileOf(id) });
-  const relay = child(process.execPath, [path.join(HERE, 'relay.mjs')], { PORT: port, HOST: '127.0.0.1', CDP: `http://127.0.0.1:${cdp}`, MIRROR_TOKEN: TOKEN });
+  const relay = child(process.execPath, [path.join(HERE, 'relay.mjs')], { PORT: port, HOST: '127.0.0.1', CDP: `http://127.0.0.1:${cdp}`, MIRROR_TOKEN: TOKEN, PHONE: phone ? '1' : '' });
   d.children = [obsidian, relay];
   console.log(`device ${id.slice(0, 6)} (${phone ? 'phone' : 'desktop'}): started, ${running.size} of ${MAX} running`);
   if (phone) phoneLayout(cdp, d).catch(() => {});
@@ -95,6 +95,7 @@ function stop(id) {
 
 // Obsidian's own phone layout, by the switch its developer docs give for trying plugins (it reloads the page and
 // is kept in the profile), and the phones' own settings folder, as Settings → Files and links would set it.
+// It picks phone or tablet by its size as it loads, so not before the relay has given it a phone's.
 async function phoneLayout(cdp, d) {
   for (let i = 0; i < 300 && !d.stopping; i++, await sleep(100)) {
     const t = await fetch(`http://127.0.0.1:${cdp}/json`).then(r => r.json()).then(l => l.find(t => t.type === 'page' && t.url.includes('/index.html'))).catch(() => null);
@@ -104,15 +105,17 @@ async function phoneLayout(cdp, d) {
       ws.onmessage = e => r(JSON.parse(e.data).result?.result?.value);
       ws.onerror = ws.onclose = () => r(false);
       ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { returnByValue: true, expression: `(folder => {
-        if (!window.app?.appId || !document.body) return false;
-        if (document.body.classList.contains('is-mobile')) return true;
+        if (!window.app?.appId || !document.body || Math.min(innerWidth, innerHeight) >= 600) return 'later';
+        const is = document.body.classList;
+        if (is.contains('is-phone')) return 'done';
         if (folder) localStorage.setItem(app.appId + '-config', folder);
-        app.emulateMobile(true);
-        return true;
+        if (is.contains('is-mobile')) location.reload(); else app.emulateMobile(true);
+        return 'reloading';
       })(${JSON.stringify(PHONE_CONFIG)})` } }));
     });
     ws.close();
-    if (done) return;
+    if (done === 'done') return;
+    if (done === 'reloading') await sleep(1500);
   }
 }
 

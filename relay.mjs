@@ -23,7 +23,10 @@ const clients = new Set();
 let page = null;
 // Obsidian's other windows (Settings opens in one), by target id; viewers show them as tabs.
 const popouts = new Map();
-let viewport = { width: 1280, height: 800 };
+// The front door (front.mjs) says when the device is a phone: its page is as wide as the screen, not the 980 px a
+// phone gives pages by default, which the desktop layout does better at.
+const PHONE = !!process.env.PHONE;
+let viewport = PHONE ? { width: 390, height: 664 } : { width: 1280, height: 800 };
 const run = Date.now();  // tells a viewer that reconnects that this is another relay
 
 const broadcast = data => { for (const viewer of clients) viewer.write(`data: ${data}\n\n`); };
@@ -314,7 +317,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/' || url.pathname === '/client.js' || url.pathname === '/gate.js') {
       const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
       res.writeHead(200, { 'content-type': file.endsWith('.js') ? 'text/javascript' : 'text/html' });
-      return res.end(fs.readFileSync(path.join(HERE, 'public', file)));
+      const body = fs.readFileSync(path.join(HERE, 'public', file), 'utf8');
+      return res.end(PHONE ? body.replace('<meta charset="utf-8">', '$&<meta name="viewport" content="width=device-width, initial-scale=1">') : body);
     }
     if (url.pathname === '/events') {
       // Snapshots are mostly CSS, and a pop-out window (Settings) repeats its opener's: compressed
