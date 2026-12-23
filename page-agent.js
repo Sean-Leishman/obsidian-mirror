@@ -363,12 +363,18 @@
   // viewer numbers its own input. For an input the viewer guessed it first calls hold(viewer,
   // seq): changes in between are held back and sent with the ack, in one message, so the viewer
   // swaps its guess for Obsidian's answer without drawing both.
-  const inputs = new Map();  // viewer -> { holding, applied, acked, timer }
+  const inputs = new Map();  // viewer -> { holding, applied, acked, timer, event }
+  // The page may have handled a held key well before the relay's ack for it runs. What is sent then shows
+  // the key's effect and must ack it as well, or the viewer draws it a second time.
+  addEventListener('keydown', e => { for (const x of inputs.values()) x.event ??= e; }, true);
+  const handled = x => { if (x.event?.defaultPrevented) x.applied = Math.max(x.applied, x.holding); };
   let held = [], flushing = false;
   const busy = () => [...inputs.values()].some(x => x.holding > x.acked);
   function hold(viewer, seq) {
     if (!inputs.has(viewer)) inputs.set(viewer, { holding: 0, applied: 0, acked: 0 });
     const x = inputs.get(viewer);
+    handled(x);
+    x.event = null;
     x.holding = Math.max(x.holding, seq);
     clearTimeout(x.timer);
     // An ack that never comes must not hold the page's changes back for good.
@@ -389,6 +395,7 @@
     held = [];
     const acks = {};
     for (const [viewer, x] of inputs) {
+      handled(x);
       if (x.applied > x.acked) acks[viewer] = x.acked = x.applied;
       if (x.holding <= x.acked) { clearTimeout(x.timer); inputs.delete(viewer); }
     }

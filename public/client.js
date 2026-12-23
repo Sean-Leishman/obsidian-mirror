@@ -633,7 +633,7 @@ function answer(seq, s) {
   }
   if (revoked) { guesses = []; blind = sent; }
   guesses = guesses.filter(g => g.seq > seq);
-  answered = seq;
+  answered = Math.max(answered, seq);
   state = s;
   // A wrong guess stops the guessing until Obsidian has answered every key typed behind it.
   if (seq >= sent) revoked = false;
