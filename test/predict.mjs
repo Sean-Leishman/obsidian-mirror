@@ -80,9 +80,17 @@ for (const ch of ' four') {
 check(median(lat) < 15, `insert: key -> visible median ${median(lat).toFixed(1)} ms (round trip ~40 ms)`);
 await settled('insert');
 
-// 2. A burst 5 ms apart ends right.
+// 2. A burst 5 ms apart ends right; at an ordinary speed no frame shows text that was never typed (a letter twice).
 for (const ch of ' five six') { key(ch); await sleep(5); }
 await settled('burst');
+await viewer.ev(`void (() => { window.drawn = new Set(); const look = () => { drawn.add(${F}.querySelector('${ED} .cm-line').textContent); requestAnimationFrame(() => setTimeout(look, 0)); }; look(); })()`);
+const full = await viewer.ev('[...drawn][0]'), more = ' and some more words at the speed people type them at';
+for (const ch of more) { await key(ch); await sleep(30); }
+await settled('ordinary speed');
+const never = (await viewer.ev('[...drawn]')).filter(t => !(full + more).startsWith(t));
+check(!never.length, `ordinary speed: no frame shows text never typed${never.length ? ` (${never.length} do, one ends ${JSON.stringify(never[0].slice(-12))})` : ''}`);
+for (const _ of more) await key('Backspace');
+await settled('taking it back');
 
 // 3. A wrong guess put right: `(` is auto-paired by Obsidian, and backspace through it.
 await key('('); await key('x');

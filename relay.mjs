@@ -250,9 +250,12 @@ async function fontRules(asked) {
 
 const INPUT = { mouse: 'Input.dispatchMouseEvent', key: 'Input.dispatchKeyEvent', text: 'Input.insertText' };
 
-// Not awaited: CDP runs one session's commands in order, so events still land in order, and
-// waiting for each to finish would cost a frame of Obsidian's (~16 ms) per event.
-function dispatch(events, viewer) {
+// Not awaited: input events land in the order they are sent, and waiting for each to finish would cost a
+// frame of Obsidian's (~16 ms) per event. But they overtake scripts still waiting to run, so two of those are
+// waited for: a scroll, or the click after it lands on other text, and hold, or a guessed letter shows twice.
+let turn = Promise.resolve(), scrolled = null;
+const dispatch = (events, viewer) => { turn = turn.then(() => replay(events, viewer)).catch(() => {}); };
+async function replay(events, viewer) {
   // Input may change a canvas: look again soon.
   still = 0;
   wake?.();
@@ -261,12 +264,13 @@ function dispatch(events, viewer) {
     const target = popouts.get(w) ?? page;
     if (!target) return;
     if (INPUT[kind]) {
+      if (scrolled && params.type !== 'mouseMoved') { await scrolled; scrolled = null; }
       // An input the viewer numbered is acked once the page has handled it (see hold and ack in
       // the agent): that is when the viewer can stop guessing what it did. Only a guessed one
       // holds the page's changes back for its ack; anything else is shown as soon as it happens.
       const agent = expression => target.send('Runtime.evaluate', { expression }).catch(() => {});
       const who = `${JSON.stringify(viewer)}, ${+seq}`;
-      if (guessed) agent(`window.__mirror?.hold(${who})`);
+      if (guessed) await agent(`window.__mirror?.hold(${who})`);
       const done = target.send(INPUT[kind], params).catch(() => {});
       if (seq) done.then(() => agent(`window.__mirror?.ack(${who})`));
     } else if (kind === 'snapshot') {
@@ -274,7 +278,7 @@ function dispatch(events, viewer) {
       target.send('Runtime.evaluate', { expression: 'window.__mirror && window.__mirror.snapshot()' }).catch(() => {});
     } else if (kind === 'scroll') {
       const { id, top, left } = params;
-      target.send('Runtime.evaluate', { expression: `window.__mirror?.scrollTo(${+id}, ${+top}, ${+left}, ${JSON.stringify(viewer)})` }).catch(() => {});
+      scrolled = target.send('Runtime.evaluate', { expression: `window.__mirror?.scrollTo(${+id}, ${+top}, ${+left}, ${JSON.stringify(viewer)})` }).catch(() => {});
     }
   }
 }

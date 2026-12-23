@@ -45,6 +45,16 @@ for (let i = 0; i < 10; i++) await viewer.send('Input.dispatchMouseEvent', { typ
 await sleep(1000);
 const tops = [await viewer.ev(`${F}.querySelector('${SC}').scrollTop`), await real.ev(`document.querySelector('${SC}').scrollTop`)];
 console.log(`after wheel in the mirror, scrollTop mirror/real: ${tops.join(' / ')}`, tops[0] > 0 && tops[0] === tops[1] ? 'OK' : 'MISMATCH');
+// and a click straight after it lands on the line under the pointer (within two lines: heights are still being found out)
+const off = [];
+await viewer.ev(`void document.getElementById('view').contentWindow.addEventListener('mousedown', e => { window.pressed = e.target.closest('.cm-line')?.textContent.trim(); }, true)`);
+for (const d of [-90, 50, -70, 100, -40, 80, -110, 60, 90, -50]) {
+  for (let i = 0; i < 8; i++) { viewer.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 700, y: 400, deltaX: 0, deltaY: d }); await sleep(16); }
+  await click(700, 400); await sleep(700);
+  const want = await viewer.ev('window.pressed');
+  if (want) off.push(await real.ev(`(v => { const { doc } = v.state, plain = t => t.replace(/[^a-z0-9]/gi, ''), n = doc.lineAt(v.state.selection.main.head).number, want = plain(${JSON.stringify(want)}).slice(0, 10); for (let d = 0; d < 200; d++) for (const m of [n - d, n + d]) if (m > 0 && m <= doc.lines && plain(doc.line(m).text).includes(want)) return d; return 200; })(app.workspace.activeEditor.editor.cm)`));
+}
+console.log(`clicks straight after the wheel, lines off: ${off.join(' ')}`, off.length && off.every(n => n <= 2) ? 'OK' : 'MISMATCH');
 
 // 3. a keyboard shortcut: Ctrl+N (new note)
 const key = async (k, code, vk, text = '', modifiers = 0) => {
