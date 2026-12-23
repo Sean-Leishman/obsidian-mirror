@@ -79,7 +79,23 @@ OBSIDIAN_BIN=/path/to/obsidian ./launch-obsidian.sh /path/to/vault &
 MIRROR_TOKEN=... node relay.mjs
 ```
 
-`systemd/` has user units for both.
+One Obsidian has one size and one set of open notes, so a phone and a laptop on it get in each other's
+way. `front.mjs` gives each device its own, on the same vault and at the same address:
+
+```sh
+OBSIDIAN_BIN=/path/to/obsidian VAULT=/path/to/vault MIRROR_TOKEN=... node front.mjs
+```
+
+- A device is a browser, remembered by a cookie. Its tabs share one Obsidian. Phones get Obsidian's own
+  phone layout.
+- Each running Obsidian takes about 500 MB. At most `MAX_DEVICES` (3) run at once, and one stops when its
+  device has been gone for `IDLE_MINUTES` (30).
+- `PHONE_CONFIG` names a settings folder in the vault for phones, such as `.obsidian-phone` (copy
+  `.obsidian` there first, or phones start with default settings). Unset, they share the desktops'.
+- An edit reaches the other devices when Obsidian saves it, after about 2 seconds. Typing in the same note
+  on two devices at the same moment can lose text.
+
+`systemd/` has a user unit for it.
 
 ## License
 

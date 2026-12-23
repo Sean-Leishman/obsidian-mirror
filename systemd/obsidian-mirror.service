@@ -1,17 +1,14 @@
 [Unit]
-Description=obsidian-mirror relay (live DOM copy of the headless Obsidian)
-Wants=obsidian-live.service
-After=obsidian-live.service
-# Restarting Obsidian restarts the relay after it. Otherwise the old relay attaches to the new
-# Obsidian first and injects the old page agent, which the new relay then leaves in place.
-PartOf=obsidian-live.service
+Description=obsidian-mirror (a headless Obsidian for each device, and its live DOM copy)
 
 [Service]
-# HOST, PORT, MIRROR_TOKEN, MIRROR_PROXY_SECRET
+# VAULT, OBSIDIAN_BIN, HOST, PORT, MIRROR_TOKEN, MIRROR_PROXY_SECRET, PHONE_CONFIG
 EnvironmentFile=%h/.config/obsidian-mirror/env
-ExecStart=/usr/bin/env node %h/Projects/obsidian-mirror/relay.mjs
+ExecStart=/usr/bin/env node %h/Projects/obsidian-mirror/front.mjs
 Restart=always
 RestartSec=2
+# It stops each Obsidian itself: told to stop all at once with its helper processes, Obsidian crashes on the way out.
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

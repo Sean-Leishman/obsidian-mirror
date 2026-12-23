@@ -8,6 +8,7 @@ import os from 'node:os';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import { TOKEN, authorized, turnedAway } from './auth.mjs';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const PORT = Number(process.env.PORT || 8484);
@@ -17,10 +18,6 @@ const CDP = process.env.CDP || 'http://127.0.0.1:9333';
 // start id in it names one version of a file, which browsers can then keep (see /res/).
 const BOOT = crypto.randomBytes(4).toString('hex');
 const AGENT = fs.readFileSync(path.join(HERE, 'page-agent.js'), 'utf8').replace("const RES = '/res/';", `const RES = '/res/${BOOT}/';`);
-// Input reaches Templater, i.e. shell commands, so every request needs this token's cookie.
-const TOKEN = process.env.MIRROR_TOKEN || crypto.randomBytes(18).toString('base64url');
-// Behind Traefik: its route logs the user in (SSO) and adds this header, which nothing else on the LAN has.
-const PROXY_SECRET = process.env.MIRROR_PROXY_SECRET || '';
 
 const clients = new Set();
 let page = null;
@@ -248,15 +245,6 @@ async function fontRules(asked) {
   return rules.join('\n');
 }
 
-const cookieToken = req => /(?:^|;\s*)mt=([^;]+)/.exec(req.headers.cookie || '')?.[1];
-const same = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
-
-const authorized = req => {
-  const c = cookieToken(req), h = req.headers['x-mirror-proxy'];
-  const viaProxy = PROXY_SECRET && typeof h === 'string' && same(h, PROXY_SECRET);
-  return viaProxy || (c && same(c, TOKEN));
-};
-
 const INPUT = { mouse: 'Input.dispatchMouseEvent', key: 'Input.dispatchKeyEvent', text: 'Input.insertText' };
 
 // Not awaited: CDP runs one session's commands in order, so events still land in order, and
@@ -322,16 +310,7 @@ function inputSocket(req, socket) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
-    const t = url.searchParams.get('token');
-    if (url.pathname === '/' && t && same(t, TOKEN)) {
-      // SameSite=Strict keeps other sites from riding the cookie into /input.
-      res.writeHead(303, { location: '/', 'set-cookie': `mt=${TOKEN}; HttpOnly; SameSite=Strict; Path=/` });
-      return res.end();
-    }
-    if (!authorized(req)) {
-      res.writeHead(401, { 'content-type': 'text/plain' });
-      return res.end('Open the URL with ?token=… that the relay printed at startup.');
-    }
+    if (turnedAway(req, res)) return;
     if (url.pathname === '/' || url.pathname === '/client.js' || url.pathname === '/gate.js') {
       const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
       res.writeHead(200, { 'content-type': file.endsWith('.js') ? 'text/javascript' : 'text/html' });

@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY relay.mjs page-agent.js launch-obsidian.sh entrypoint.sh fetch-fonts.mjs ./
+COPY relay.mjs auth.mjs page-agent.js launch-obsidian.sh entrypoint.sh fetch-fonts.mjs ./
 COPY public ./public
 
 # Fonts fetch-fonts.mjs downloads live in the data volume, so they are fetched once.

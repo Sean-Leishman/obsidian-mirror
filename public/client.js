@@ -250,6 +250,11 @@ function load(msg) {
   if (!cur.fonts.length) cur.fonts = sheetsFrom([fontsCss]);
   setSheets(msg.sheets);
   loadFonts();
+  // Obsidian's phone layout is made for the phone's own width; without this a phone lays pages out at 980 px.
+  // The desktop layout does better at those.
+  if (doc.body.classList.contains('is-mobile') && !document.querySelector('meta[name=viewport]')) {
+    document.head.append(Object.assign(document.createElement('meta'), { name: 'viewport', content: 'width=device-width, initial-scale=1' }));
+  }
   cur.styled = true;
   reveal(cur);
 }
@@ -338,9 +343,12 @@ function behind(w, msg) {
 // differs draws the page at Obsidian's size, scaled to fit: any other size would lay text out
 // differently from where Obsidian puts the cursor, the selection and clicks.
 let shown = null;
+// The height there is for Obsidian. A phone's keyboard covers the page without making it shorter: only the
+// visual viewport says so (zoomed in with two fingers it is smaller too, and that is no reason to resize).
+const room = () => (visualViewport.scale > 1.01 ? innerHeight : Math.round(visualViewport.height)) - tabsEl.offsetHeight;
 function fit({ width, height }, ...frames) {
   shown = { width, height };
-  const s = Math.min(innerWidth / width, (innerHeight - tabsEl.offsetHeight) / height);
+  const s = Math.min(innerWidth / width, room() / height);
   for (const f of frames.length ? frames : document.querySelectorAll('iframe')) {
     f.style.width = `${width}px`;
     f.style.height = `${height}px`;
@@ -349,7 +357,7 @@ function fit({ width, height }, ...frames) {
 }
 const sendViewport = () => fetch('/viewport', {
   method: 'POST',
-  body: JSON.stringify({ width: innerWidth, height: innerHeight - tabsEl.offsetHeight }),
+  body: JSON.stringify({ width: innerWidth, height: room() }),
 });
 
 // Using this device takes the size back from another one.
@@ -358,7 +366,7 @@ function claim(e) {
   // Browsers also report a resting mouse when the page under it changes, as it does when another device takes over.
   if (e.type === 'mousemove' && !e.movementX && !e.movementY) return;
   if (document.hidden || !shown || performance.now() - claimed < 1000) return;
-  if (shown.width === innerWidth && shown.height === innerHeight - tabsEl.offsetHeight) return;
+  if (shown.width === innerWidth && shown.height === room()) return;
   claimed = performance.now();
   sendViewport();
 }
@@ -413,7 +421,10 @@ function switchTo(id, opened = false) {
   showTitle();
 }
 let resizeTimer;
-addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(sendViewport, 150); });
+const resized = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(sendViewport, 150); };
+addEventListener('resize', resized);
+// iOS also pushes the page up to show what is typed in; at its new size all of it fits.
+visualViewport.addEventListener('resize', () => { scrollTo(0, 0); resized(); });
 sendViewport();
 
 // ---- Input: replay what happens here on the real app, in order, over one WebSocket. ----

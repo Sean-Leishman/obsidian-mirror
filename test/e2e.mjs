@@ -94,14 +94,14 @@ await real.ev(`app.commands.executeCommandById('graph:open')`); await sleep(3000
 const picture = await viewer.ev(`(c => c ? c.style.backgroundImage.slice(0, 22) : 'no canvas')(${F}.querySelector('.view-content canvas'))`);
 console.log(`Graph view canvas in the copy: ${picture}`, picture.startsWith('url("data:image/') ? 'OK' : 'MISSING');
 await real.ev(`app.workspace.getLeavesOfType('graph').forEach(l => l.detach())`); await sleep(500);
-// 7. Another device (here a bare request) takes the size. A resting mouse here leaves it there; moving it takes it back.
+// 7. Another window (here a bare request) takes the size. A resting mouse here leaves it there; moving it takes it back.
 const size = () => real.ev(`innerWidth + 'x' + innerHeight`), mine = await size();
 const move = x => viewer.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y: 300 });
 await move(600);
-await fetch(`${RELAY}/viewport`, { method: 'POST', headers: { cookie: `mt=${process.env.MIRROR_TOKEN}` }, body: JSON.stringify({ width: 800, height: 600 }) });
+await viewer.ev(`fetch('/viewport', { method: 'POST', body: JSON.stringify({ width: 800, height: 600 }) }).then(() => 1)`);
 await sleep(1200); const taken = await size();
 await move(620); await move(640); await sleep(800); const back = await size();
-console.log(`size: ${mine}, other device ${taken}, mouse moved here ${back}`, taken === '800x600' && back === mine ? 'OK' : 'WRONG');
+console.log(`size: ${mine}, other window ${taken}, mouse moved here ${back}`, taken === '800x600' && back === mine ? 'OK' : 'WRONG');
 const shot = await viewer.send('Page.captureScreenshot', { format: 'png' });
 (await import('fs')).writeFileSync(process.env.SHOT || '/tmp/mirror-e2e.png', Buffer.from(shot.result.data, 'base64'));
 process.exit(0);
