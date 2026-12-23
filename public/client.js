@@ -589,9 +589,9 @@ function predict(e, seq) {
   // Only from a state Obsidian has reported after every key that was not guessed.
   let why = !key || e.ctrlKey || e.metaKey || e.altKey ? 'not a typed key' : !showing ? 'round trip short'
     : revoked ? 'wrong guess' : !state ? 'no state' : answered < blind ? 'waiting for an earlier key' : '';
-  if (!why && gateOf(state) === 'motion' && state.lines) {
-    const from = moved(state, guesses);
-    v = from && motion(key, from, state.lines.rows) ? 'move' : 'hold';
+  if (!why && gateOf(state) === 'motion' && (guesses.some(g => g.v === 'move') || (state.lines && (state.lines.rows.length || /^[jk]$/.test(key))))) {
+    const from = guesses.every(g => g.v === 'move') && moved(state, guesses);
+    v = from && step(key, from, state.lines) ? 'move' : 'hold';
     why = 'normal mode, motion gate';
   } else if (!why && (key !== 'Enter' || state.enter)) {
     const at = guesses.reduce((at, g) => reached(state.reach, at, g), state.reach?.at);
@@ -624,7 +624,7 @@ function answer(seq, s) {
   const done = guesses.filter(g => g.seq <= seq);
   if (done.length && done.every(g => g.v === 'move') && state.lines && s.lines) {
     const p = moved(state, done);
-    if (!p || state.lines.rows[p.row].from + p.col !== s.lines.head) revoked = true;
+    if (!p || lineOf(state.lines, p.row).from + p.col !== s.lines.head) revoked = true;
   }
   const typed = guesses.filter(g => g.seq <= seq && g.v === 'show');
   if (typed.length && typed.every(g => g.key !== 'BS' && g.key !== 'Enter') && s.at && !('i' in s.at)) {
@@ -648,7 +648,7 @@ function guess() {
   for (const g of guesses) {
     let ok;
     if (g.v === 'show') ok = at = at && type(at, g.key);
-    else if (g.v === 'move') { const from = pos; ok = (pos = pos && motion(g.key, pos, state.lines.rows)) && moveTo(from, pos); }
+    else if (g.v === 'move') { const from = pos; ok = (pos = pos && step(g.key, pos, state.lines)) && moveTo(from, pos); }
     else ok = (col = reached(state.reach, col, g)) !== null && moveCursor(col);
     if (!ok) break;
     kept++;
@@ -701,45 +701,50 @@ function type({ node, off, el, i, box }, key) {
 function moved(s, list) {
   const L = s.lines;
   let p = L && { row: L.at, col: L.col, want: L.want ?? Infinity };
-  for (const g of list) if (g.v === 'move') p = p && motion(g.key, p, L.rows);
+  for (const g of list) if (g.v === 'move') p = p && step(g.key, p, L);
   return p;
 }
+// One motion further. The agent's `lands` are for the column the cursor aimed for when it measured them.
+const step = (key, p, L) => motion(key, p, L.rows, p.want === (L.want ?? Infinity) ? L.lands : {});
+const lineOf = (L, row) => L.rows[row] ?? L.lands[row];
 
 // The same in the stretch of the line the agent measured (`reach`), for a line that is not in `lines`.
 const reached = (reach, at, g) => g.v === 'word' ? within(reach, at, g.key) : at + (g.v === 'right') - (g.v === 'left');
 
 // Vim's block cursor from `from` to `to` among the lines the agent reported: moved by as much as
-// the two characters are apart in this copy.
+// the two characters are apart in this copy, and in the second one's font.
 function moveTo(from, to) {
-  const L = state.lines, r = L.rows[to.row], el = nodes.get(L.cur), t = el?.firstChild;
+  const el = nodes.get(state.lines.cur), t = el?.firstChild, a = charAt(from), b = charAt(to);
   // On a tab (a nested list's indent) Obsidian draws the cursor somewhere along it.
-  if ([from, to].some(p => L.rows[p.row].text[p.col] === '\t')) return false;
-  const a = charBox(from), b = charBox(to);
-  if (!a || !b || !el || t?.nodeType !== 3) return false;
-  const [left, top, data] = [el.style.left, el.style.top, t.data];
-  el.style.left = `${parseFloat(left) + b.left - a.left}px`;
-  el.style.top = `${parseFloat(top) + b.top - a.top}px`;
-  t.data = !r.text[to.col] || r.text[to.col] === ' ' ? '\u00a0' : r.text[to.col];
-  undo.push(() => { el.style.left = left; el.style.top = top; t.data = data; });
+  if (!a || !b || t?.nodeType !== 3 || a.char === '\t' || b.char === '\t') return false;
+  const style = el.style.cssText, data = t.data, height = `${parseFloat(el.style.height) + b.box.height - a.box.height}px`;
+  Object.assign(el.style, { left: `${parseFloat(el.style.left) + b.box.left - a.box.left}px`, top: `${parseFloat(el.style.top) + b.box.top - a.box.top}px` });
+  if (a.font.join() !== b.font.join()) [el.style.height, el.style.lineHeight, el.style.fontFamily, el.style.fontSize, el.style.fontWeight] = [height, height, ...b.font];
+  t.data = !b.char || b.char === ' ' ? '\u00a0' : b.char;
+  undo.push(() => { el.style.cssText = style; t.data = data; });
   return true;
 }
 
-// Where character `col` of line `row` is in this copy. An empty line has none, so one is put in
-// for as long as it takes to measure it.
-function charBox({ row, col }) {
-  const r = state.lines.rows[row], line = nodes.get(r?.id);
-  if (!line?.isConnected) return null;
-  const probe = r.text ? null : line.insertBefore(doc.createTextNode('x'), line.firstChild);
-  const texts = doc.createTreeWalker(line, NodeFilter.SHOW_TEXT);
-  let text = line.textContent === (r.text || 'x') ? texts.nextNode() : null;
-  while (text && col >= text.length) { col -= text.length; text = texts.nextNode(); }
-  if (!text) { probe?.remove(); return null; }
-  const at = doc.createRange();
+// Character `col` of line `row` in this copy: itself, its box and its font. An empty line has none,
+// so one is put in for as long as it takes to measure it.
+function charAt({ row, col }) {
+  const r = lineOf(state.lines, row), n = nodes.get(r?.id);
+  if (!n?.isConnected) return null;
+  let text = n, probe = null;
+  if (n.nodeType === 3) col = r.off;
+  else {
+    if (!r.text) probe = n.insertBefore(doc.createTextNode('x'), n.firstChild);
+    const texts = doc.createTreeWalker(n, NodeFilter.SHOW_TEXT);
+    text = n.textContent === (r.text || 'x') ? texts.nextNode() : null;
+    while (text && col >= text.length) { col -= text.length; text = texts.nextNode(); }
+  }
+  if (!text || col >= text.length) { probe?.remove(); return null; }
+  const at = doc.createRange(), s = win.getComputedStyle(text.parentElement);
   at.setStart(text, col);
   at.setEnd(text, col + 1);
-  const box = at.getBoundingClientRect();
+  const out = { char: probe ? '' : text.data[col], box: at.getBoundingClientRect(), font: [s.fontFamily, s.fontSize, s.fontWeight] };
   probe?.remove();
-  return box;
+  return out;
 }
 
 // Enter on a plain line (the agent's `enter`): the line ends at the cursor and the rest, less the

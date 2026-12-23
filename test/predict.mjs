@@ -153,6 +153,43 @@ check(here === 'pla' && there === here, `text box: mirror matches the real app (
 check(await viewer.ev(`((c, b) => !!c && c.left > b.left && c.right < b.right && c.top >= b.top && c.bottom <= b.bottom)(${F}.querySelector('.mirror-caret')?.getBoundingClientRect(), ${F}.${BOX}.getBoundingClientRect())`), 'text box: the caret is drawn in it');
 await key('Escape'); await sleep(300);
 
-await real.ev(`(f => f && app.vault.delete(f))(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}))`);
+// 8. j and k in normal mode, onto lines with a link, bold or code too: at once where no Markdown shows or hides
+// for the cursor, and no frame has the block anywhere but where it was or where Obsidian then puts it.
+const LINES = ['# Heading', 'plain text after a heading', '- an item with **bold** words and a [[link]] in it', 'far from `code` and **bold** text, a paragraph', '', '1. **bold** opens this item, then plain words', '- [ ] a task to do some day', 'an escaped\\_letter on a line', '```js', 'const a = 1, b = 2, c = 3;', '```',
+  '> [!note] A callout', '> its body', '---', 'plain, below a callout', 'plain again', 'and [text](https://example.com/) at the end', 'the end of the callout', '', 'after it', 'last line'];
+await real.ev(`(async () => {
+  await app.vault.modify(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}), ${JSON.stringify(LINES.join('\n') + '\n')});
+  app.workspace.activeEditor.editor.cm.focus();
+})()`);
+await sleep(600);
+await viewer.ev(`void (window.places = [], (function look() {
+  const c = ${F}.querySelector('.workspace-leaf.mod-active .cm-fat-cursor.cm-cursor-primary'), b = c?.getBoundingClientRect();
+  const at = b && [b.left, b.top, b.height].map(Math.round).join() + ' ' + c.textContent.trim();
+  if (at && at !== places.at(-1)) places.push(at);
+  requestAnimationFrame(() => setTimeout(look, 0));
+})())`);
+const onLine = `(v => v.state.doc.lineAt(v.state.selection.main.head).number)(app.workspace.activeEditor.editor.cm)`;
+// The same place to a pixel or two, and the same letter.
+const same = (p, q) => p.split(' ')[1] === q.split(' ')[1] && p.split(' ')[0].split(',').every((n, i) => Math.abs(n - q.split(' ')[0].split(',')[i]) <= 2);
+const quick = new Set(), astray = [];
+let moves = 0;
+for (const col of [0, 6, 16]) {
+  await real.ev(`(v => v.dispatch({ selection: { anchor: v.state.doc.line(2).from + ${col} } }))(app.workspace.activeEditor.editor.cm)`);
+  await key('l'); await key('h'); await sleep(400);
+  for (const k of [...'j'.repeat(LINES.length - 2), ...'k'.repeat(LINES.length - 2)]) {
+    const from = await real.ev(onLine), before = await viewer.ev(`(window.places = places.slice(-1))[0]`);
+    const ms = await timed(k, 'places.length > 1');
+    await sleep(150);
+    const drawn = await viewer.ev('places'), to = await real.ev(onLine);
+    moves++;
+    if (ms < 30) quick.add(`${from}${k}${col}`);
+    if (drawn.some(p => !same(p, before) && !same(p, drawn.at(-1)))) astray.push(`${k} at ${col} from ${JSON.stringify(LINES[from - 1])} to ${JSON.stringify(LINES[to - 1])}: ${drawn.join(' | ')}`);
+  }
+}
+check(!astray.length, `j and k: ${moves} moves, the block never drawn astray${astray.map(a => `\n       ${a}`).join('')}`);
+const slow = ['2j0', '3j0', '4j0', '5j0', '2j6', '3j16', '6j16', '15j6', '6k0', '3k0'].filter(m => !quick.has(m));
+check(!slow.length, `j and k: drawn at once ${quick.size} of ${moves}${slow.length ? `, not ${slow.join(' ')}` : ''}`);
+
+await real.ev(`void (f => f && app.vault.delete(f))(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}))`);
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exit(failed ? 1 : 0);

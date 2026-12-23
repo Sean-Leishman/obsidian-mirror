@@ -255,10 +255,14 @@
 
   // The page's element for `line` if it shows just the line's text: nothing Live Preview hides or draws.
   function shownLine(view, line) {
+    const el = lineEl(view, line);
+    return el && ids.get(el) && el.textContent === line.text ? el : null;
+  }
+  function lineEl(view, line) {
     const { node, offset } = view.domAtPos(line.from);
     const at = node.nodeType === 3 ? node.parentElement : node === view.contentDOM ? node.childNodes[offset] : node;
     const el = at?.closest?.('.cm-line');
-    return el && ids.get(el) && el.textContent === line.text ? el : null;
+    return el && view.posAtDOM(el) === line.from ? el : null;  // not the one after a hidden line
   }
   const kindOf = el => [...el.classList].filter(c => c !== 'cm-active').join(' ');
   // One that is not a heading, list, quote or code line either.
@@ -290,17 +294,15 @@
       if (r.top < box.top || r.bottom > box.bottom) return null;
       return { from: line.from, text: line.text, id: ids.get(el) };
     };
-    const mid = plain(here.number);
-    if (!mid) return null;
-    const rows = [mid];
+    const mid = plain(here.number), rows = mid ? [mid] : [];
     let at = 0;
-    for (let n = here.number - 1; n >= Math.max(1, here.number - LINES); n--) {
+    for (let n = here.number - 1; mid && n >= Math.max(1, here.number - LINES); n--) {
       const r = plain(n);
       if (!r) break;
       rows.unshift(r);
       at++;
     }
-    for (let n = here.number + 1; n <= Math.min(doc.lines, here.number + LINES); n++) {
+    for (let n = here.number + 1; mid && n <= Math.min(doc.lines, here.number + LINES); n++) {
       const r = plain(n);
       if (!r) break;
       rows.push(r);
@@ -308,7 +310,52 @@
     // The column j and k aim for: vim's own, when the last motion kept one (null: the line's end).
     const vim = view.cm.state.vim, last = vim.lastMotion?.name, col = head - here.from;
     const want = last === 'moveByLines' || last === 'moveToEol' ? vim.lastHPos : col;
-    return { rows, at, col, want, head, cur: ids.get(cur) };
+    // j and k also go onto and off other lines, where the cursor lands beside no Markdown that Live Preview
+    // would show or hide for it: by the same row numbers, each with its letter's place.
+    const lands = {}, from = mid ?? letterAt(view, here, head);
+    if (!mid && from) lands[at] = from;
+    for (const step of from && apart(lineEl(view, here)) ? [-1, 1] : []) {
+      // Leaving a line hides its Markdown again: it may wrap less, or draw something, above the lines below.
+      if (step > 0 && !quietAt(view, here, head) && (/!\[|[$<|]/.test(here.text) || view.coordsAtPos(here.from, 1)?.top !== view.coordsAtPos(here.to, -1)?.top)) continue;
+      for (let i = step, n; (n = here.number + i) >= 1 && n <= doc.lines && Math.abs(i) <= LINES; i += step) {
+        if (rows[at + i]) continue;
+        const line = doc.line(n), r = lineEl(view, line)?.getBoundingClientRect();
+        const spot = r && r.top >= box.top && r.bottom <= box.bottom && quietAt(view, line, line.from + Math.min(want ?? Infinity, Math.max(line.length - 1, 0)));
+        if (!spot) break;
+        lands[at + i] = spot;
+      }
+    }
+    return { rows, lands, at, col, want, head, cur: ids.get(cur) };
+  }
+
+  // Not in a block that Live Preview draws while the cursor is elsewhere (coming or going changes its height).
+  // A callout goes on to the next blank line, whatever the lines in between look like.
+  const BLOCK = '[class*="HyperMD-quote"], [class*="HyperMD-codeblock"], [class*="HyperMD-table"], .HyperMD-callout';
+  function apart(el) {
+    for (let e = el; e && !e.matches('.HyperMD-empty-line'); e = e.previousElementSibling) if (!e.matches('.cm-line') || e.matches(BLOCK)) return false;
+    return true;
+  }
+
+  // Whether the page shows the note's text as written at `p`.
+  function shows(view, p) {
+    const { node, offset } = view.domAtPos(p);
+    return node.nodeType === 3 && view.state.sliceDoc(p - offset, p - offset + node.length) === node.data;
+  }
+  // The letter at `p` on `line`, by its text node; an empty line has none.
+  function letterAt(view, line, p) {
+    const el = lineEl(view, line), { node, offset } = view.domAtPos(p);
+    if (!line.length) return el && ids.get(el) && !el.textContent ? { from: line.from, col: 0, id: ids.get(el), text: '' } : null;
+    return el && ids.get(node) && shows(view, p) ? { from: line.from, col: p - line.from, id: ids.get(node), off: offset } : null;
+  }
+  // The same, if the cursor can come there without the text moving: no Markdown is hidden right before it, or
+  // around it (in bold, a link or code), and none that shows for a cursor anywhere on the line.
+  function quietAt(view, line, p) {
+    const to = letterAt(view, line, p), el = lineEl(view, line);
+    if (!to || !apart(el) || /^\s*#{1,6}\s/.test(line.text)) return null;
+    if (!line.length || (el.textContent === line.text && !el.querySelector(INLINE))) return to;
+    if (/\\/.test(line.text) || (to.off === 0 && p > line.from && !shows(view, p - 1))) return null;
+    for (let e = view.domAtPos(p).node.parentElement; e !== el; e = e.parentElement) if (![...e.classList].every(c => /^(list-|cm-(list-|hmd-list-|indent-|formatting(-list|$)))/.test(c))) return null;
+    return to;
   }
 
   // The relay calls ack(viewer, seq) once the page has handled that viewer's input `seq`; each

@@ -23,23 +23,25 @@ export function verdict(gate, key, { mapped = '', reach } = {}) {
 
 // Where a vim motion in normal mode takes the cursor, among the lines the agent measured around it
 // (`lines` in vimGate there): `rows` of plain text, the cursor at `row`, `col`, aiming for column
-// `want` on its way up or down (Infinity after `$`). Returns the new { row, col, want }, or null
-// when the motion leaves those lines or is not one of these.
-export function motion(key, { row, col, want }, rows) {
+// `want` on its way up or down (Infinity after `$`). `lands`: by the same row numbers, where `j` and `k`
+// go on lines that are not plain. Returns the new { row, col, want }, or null when the motion leaves
+// those lines or is not one of these.
+export function motion(key, { row, col, want }, rows, lands = {}) {
   const last = r => Math.max(rows[r].text.length - 1, 0);
   // On a line of blanks only, vim stops on the last of them.
   const firstNonBlank = r => { const i = rows[r].text.search(/\S/); return i < 0 ? last(r) : i; };
   const to = (r, c, w = c) => ({ row: r, col: c, want: w });
+  if (key === 'j' || key === 'k') {
+    const r = row + (key === 'j' ? 1 : -1);
+    return rows[r] ? to(r, Math.min(want, last(r)), want) : lands[r] ? to(r, lands[r].col, want) : null;
+  }
+  if (!rows[row]) return null;
   switch (key) {
     case 'h': return to(row, Math.max(col - 1, 0));
     case 'l': return to(row, Math.min(col + 1, last(row)));
     case '0': return to(row, 0);
     case '^': return to(row, firstNonBlank(row));
     case '$': return to(row, last(row), Infinity);
-    case 'j': case 'k': {
-      const r = row + (key === 'j' ? 1 : -1);
-      return rows[r] ? to(r, Math.min(want, last(r)), want) : null;
-    }
     case 'Enter': case '+': case '-': {
       const r = row + (key === '-' ? -1 : 1);
       return rows[r] ? to(r, firstNonBlank(r)) : null;
