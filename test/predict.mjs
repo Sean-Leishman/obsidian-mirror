@@ -190,6 +190,21 @@ check(!astray.length, `j and k: ${moves} moves, the block never drawn astray${as
 const slow = ['2j0', '3j0', '4j0', '5j0', '2j6', '3j16', '6j16', '15j6', '6k0', '3k0'].filter(m => !quick.has(m));
 check(!slow.length, `j and k: drawn at once ${quick.size} of ${moves}${slow.length ? `, not ${slow.join(' ')}` : ''}`);
 
+// 9. A table's cells are editors of their own, in the note's vim mode: its keys are not typed text there.
+await real.ev(`(async () => {
+  await app.vault.modify(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}), '\\n| ab | cd |\\n| --- | --- |\\n| ef | gh |\\n');
+  (v => { v.focus(); v.dispatch({ selection: { anchor: 0 } }); })(app.workspace.activeEditor.editor.cm);
+})()`);
+await sleep(500);
+await key('j'); await sleep(400);
+check(await real.ev(`!!document.activeElement.closest('.cm-table-widget, .table-cell-wrapper')`), 'table: j goes into it');
+const flashed = new Set();
+for (const k of 'jkl') {
+  key(k);
+  for (const t0 = performance.now(); performance.now() - t0 < 300;) if (/[jkl]/.test(await mirrorText())) flashed.add(k);
+}
+check(!flashed.size, `table: j, k and l are never drawn as text${flashed.size ? ` (${[...flashed]} was)` : ''}`);
+
 await real.ev(`void (f => f && app.vault.delete(f))(app.vault.getAbstractFileByPath(${JSON.stringify(PATH)}))`);
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exit(failed ? 1 : 0);

@@ -167,9 +167,10 @@
     if (!el?.isContentEditable || !sel.rangeCount) return { mode: 'unknown' };
     const at = sel.isCollapsed ? where(sel.focusNode, sel.focusOffset) : null;
     const view = window.app?.workspace.activeEditor?.editor?.cm;
-    // The note title, or an editor without vim: typed text goes in where the caret is.
-    if (view?.contentDOM !== el || !view.cm?.state.vim) return { mode: sel.isCollapsed ? 'insert' : 'other', at };
-    const vim = view.cm.state.vim, is = vim.inputState;
+    const vim = view?.cm?.state.vim, is = vim?.inputState;
+    // The note title, or an editor without vim: typed text goes in where the caret is. A table cell has an
+    // editor of its own, in the note's vim mode.
+    if (view?.contentDOM !== el || !vim) return { mode: sel.isCollapsed && (!vim || vim.insertMode || !view.dom.contains(el)) ? 'insert' : 'other', at };
     const mode = vim.insertMode ? (view.cm.state.overwrite || !sel.isCollapsed ? 'other' : 'insert')
       : vim.visualMode ? 'other' : 'normal';
     const pending = !!(is.keyBuffer.length || is.operator || is.motion || is.prefixRepeat.length
