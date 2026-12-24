@@ -546,6 +546,20 @@
     scrolling = el;
     scrollingUntil = performance.now() + 300;
   };
+  // Just after a scroll the two pages can show other text at the same scroll position, because CodeMirror is still
+  // finding out how high the new lines are. So a press comes with its line, which is first put where the viewer
+  // has it: after a frame, in which those lines are drawn, and again if that changed their heights. A line that was
+  // out of reach meanwhile has been drawn anew, so it is known by its text.
+  const align = async (id, top, text) => {
+    const box = scrolling, off = el => el.getBoundingClientRect().top - top;
+    for (let tries = 3; tries && performance.now() < scrollingUntil; tries--) {
+      await new Promise(r => { requestAnimationFrame(r); setTimeout(r, 50); });
+      const line = byId.get(id) ?? [...box.querySelectorAll('.cm-content > *')].filter(l => l.textContent.slice(0, 200) === text)
+        .sort((a, b) => Math.abs(off(a)) - Math.abs(off(b)))[0];
+      if (!line || !box.contains(line) || Math.abs(off(line)) < 1) return;
+      box.scrollTop += off(line);
+    }
+  };
 
   // Chromium's scrollbars take 12px from the text; Firefox's and macOS's overlay it, so lines would
   // wrap differently in the copy and the cursor, selection and clicks would land off the text. No
@@ -567,6 +581,6 @@
       && { id, x, y, w, h, l: x - r.left, t: y - r.top };
   }).filter(Boolean);
 
-  window.__mirror = { snapshot, scrollTo, hold, ack, canvases };
+  window.__mirror = { snapshot, scrollTo, align, hold, ack, canvases };
   snapshot();
 })();

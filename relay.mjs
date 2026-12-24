@@ -259,7 +259,7 @@ async function replay(events, viewer) {
   // Input may change a canvas: look again soon.
   still = 0;
   wake?.();
-  for (const { kind, seq, guessed, w, ...params } of events) {
+  for (const { kind, seq, guessed, w, line, ...params } of events) {
     // To the window the viewer is showing.
     const target = popouts.get(w) ?? page;
     if (!target) return;
@@ -268,9 +268,10 @@ async function replay(events, viewer) {
       // An input the viewer numbered is acked once the page has handled it (see hold and ack in
       // the agent): that is when the viewer can stop guessing what it did. Only a guessed one
       // holds the page's changes back for its ack; anything else is shown as soon as it happens.
-      const agent = expression => target.send('Runtime.evaluate', { expression }).catch(() => {});
+      const agent = expression => target.send('Runtime.evaluate', { expression, awaitPromise: true }).catch(() => {});
       const who = `${JSON.stringify(viewer)}, ${+seq}`;
       if (guessed) await agent(`window.__mirror?.hold(${who})`);
+      if (line) await agent(`window.__mirror?.align(${+line[0]}, ${+line[1]}, ${JSON.stringify(String(line[2]))})`);
       const done = target.send(INPUT[kind], params).catch(() => {});
       if (seq) done.then(() => agent(`window.__mirror?.ack(${who})`));
     } else if (kind === 'snapshot') {

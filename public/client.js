@@ -458,17 +458,27 @@ function flush() {
 const latest = new Map();
 let tick = null;
 const takeLatest = () => { outbox.push(...latest.values()); latest.clear(); };
+const soon = () => { tick ??= requestAnimationFrame(() => { tick = null; if (!pressed) { takeLatest(); flush(); } }); };
+// The press of a click under way: until the pointer moves off or the button goes up, scrolls wait. Browsers glide
+// on for some 200 ms after the wheel, and text moving under a held button would be selected.
+let pressed = null;
 function post(ev) {
   ev.w = active;
+  if (pressed && ev.type === 'mouseMoved') {
+    if (ev.buttons && Math.hypot(ev.x - pressed.x, ev.y - pressed.y) < 4) return;
+    pressed = null;
+  }
   if (ev.type === 'mouseMoved' || ev.kind === 'scroll') {
     latest.set(ev.kind === 'scroll' ? ev.id : 'pointer', ev);
-    tick ??= requestAnimationFrame(() => { tick = null; takeLatest(); flush(); });
+    soon();
     return;
   }
-  settle();
-  takeLatest();
+  const click = pressed && ev.type === 'mouseReleased';
+  pressed = ev.type === 'mousePressed' ? ev : null;
+  if (!click) { settle(); takeLatest(); }
   outbox.push(ev);
   flush();
+  if (click) { settle(); soon(); }
 }
 
 const mods = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -482,7 +492,11 @@ const mouse = (e, type, extra = {}) => post({
 const stop = e => e.preventDefault();
 function wire(win) {
   const doc = win.document;
-  win.addEventListener('mousedown', e => mouse(e, 'mousePressed', { button: BUTTONS[e.button], clickCount: e.detail || 1 }), true);
+  // A press on a note names the line it is on, or the table, and where that is here (see align in the agent).
+  win.addEventListener('mousedown', e => {
+    const line = e.target.closest('.cm-content > :not(.cm-content .cm-content > *)');
+    mouse(e, 'mousePressed', { button: BUTTONS[e.button], clickCount: e.detail || 1, line: line && [idOf.get(line), line.getBoundingClientRect().top, line.textContent.slice(0, 200)] });
+  }, true);
   win.addEventListener('mouseup', e => mouse(e, 'mouseReleased', { button: BUTTONS[e.button], clickCount: e.detail || 1 }), true);
   win.addEventListener('mousemove', e => mouse(e, 'mouseMoved', { button: e.buttons & 1 ? 'left' : e.buttons & 2 ? 'right' : 'none' }), true);
   // The wheel scrolls this copy at once (see the scroll listener); only Ctrl+wheel, Obsidian's zoom,
